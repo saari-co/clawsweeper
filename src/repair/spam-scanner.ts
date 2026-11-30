@@ -10,8 +10,9 @@ import {
   commentVersionKey,
   normalizeModelResults,
   normalizeSpamComment,
-  prioritizeSpamScanComments,
+  planSpamCommentFetches,
   renderSpamAuditRecord,
+  selectSpamScanComments,
   shouldSendToCheapModel,
   spamAuditKey,
   SPAM_MODEL_SYSTEM_PROMPT,
@@ -124,11 +125,11 @@ console.log(JSON.stringify(report, null, 2));
 
 async function listCandidateComments() {
   const comments: SpamScanComment[] = [];
-  const exactScan = commentIds.size > 0 || reviewCommentIds.size > 0;
-  const fetchLimit = exactScan ? maxComments : broadFetchLimit(maxComments);
+  const fetchPlan = planSpamCommentFetches({ commentIds, reviewCommentIds });
+  const fetchLimit = fetchPlan.exact ? maxComments : broadFetchLimit(maxComments);
   if (commentIds.size > 0) {
     for (const id of commentIds) comments.push(fetchIssueComment(id));
-  } else {
+  } else if (fetchPlan.includeBroadIssueComments) {
     comments.push(
       ...ghPagedLimit<LooseRecord>(
         `repos/${targetRepo}/issues/comments?since=${encodeURIComponent(since)}&sort=updated&direction=desc`,
@@ -139,7 +140,7 @@ async function listCandidateComments() {
 
   if (reviewCommentIds.size > 0) {
     for (const id of reviewCommentIds) comments.push(fetchReviewComment(id));
-  } else if (commentIds.size === 0) {
+  } else if (fetchPlan.includeBroadReviewComments) {
     comments.push(
       ...ghPagedLimit<LooseRecord>(
         `repos/${targetRepo}/pulls/comments?since=${encodeURIComponent(since)}&sort=updated&direction=desc`,
@@ -150,9 +151,10 @@ async function listCandidateComments() {
 
   const unique = uniqueComments(comments);
   hydrateMinimization(unique);
-  if (exactScan) return unique.slice(0, maxComments);
-  return prioritizeSpamScanComments({
+  return selectSpamScanComments({
     comments: unique,
+    commentIds,
+    reviewCommentIds,
     maxComments,
     processedCommentVersionKeys: processed,
     trustedBots,

@@ -35,6 +35,7 @@ const MUTATING_ACTIONS = new Set([
   "post_merge_close",
 ]);
 const FIX_ACTIONS = new Set(["fix_needed", "build_fix_artifact", "open_fix_pr"]);
+let reviewRepo = "";
 
 const args = parseArgs(process.argv.slice(2));
 const inputs = args._;
@@ -84,6 +85,7 @@ function findResultPaths(inputPath: string) {
 function reviewResult(resultPath: string): JsonValue {
   const runDir = path.dirname(resultPath);
   const result = JSON.parse(fs.readFileSync(resultPath, "utf8"));
+  reviewRepo = typeof result.repo === "string" ? result.repo.trim() : "";
   const plan = readSiblingJson(runDir, "cluster-plan.json");
   const failures: string[] = [];
   const warnings: string[] = [];
@@ -603,9 +605,39 @@ function isExternalUrl(value: string) {
 }
 
 function normalizeRef(ref: JsonValue) {
-  const match = String(ref).match(/(?:issues|pull)\/(\d+)\b|^#?(\d+)$/);
+  const text = String(ref ?? "").trim();
+  if (!text) return "";
+  if (/^https?:\/\//i.test(text)) return githubItemRef(text);
+  const match = text.match(/(?:issues|pull)\/(\d+)\b|^#?(\d+)$/);
   if (!match) return "";
   return `#${match[1] ?? match[2]}`;
+}
+
+function githubItemRef(text: string) {
+  let url: URL;
+  try {
+    url = new URL(text);
+  } catch {
+    return "";
+  }
+  const host = url.hostname.toLowerCase().replace(/^www\./, "");
+  if (host !== "github.com") return "";
+  const match = url.pathname.match(/^\/([^/]+)\/([^/]+)\/(?:issues|pull)\/(\d+)(?:\/|$)/);
+  const ownerPart = match?.[1];
+  const repoPart = match?.[2];
+  const numberPart = match?.[3];
+  if (!ownerPart || !repoPart || !numberPart) return "";
+  let owner = "";
+  let repo = "";
+  try {
+    owner = decodeURIComponent(ownerPart);
+    repo = decodeURIComponent(repoPart);
+  } catch {
+    return "";
+  }
+  const itemRepo = `${owner}/${repo}`;
+  if (reviewRepo && itemRepo.toLowerCase() !== reviewRepo.toLowerCase()) return "";
+  return `#${numberPart}`;
 }
 
 function relative(filePath: string) {

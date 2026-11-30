@@ -702,23 +702,63 @@ function changedGateCommandParts(
   return gateParts;
 }
 
+const NON_DOC_REPAIR_DELTA_FILE =
+  /\.(?:cjs|go|js|json|jsx|lock|mjs|py|rs|sh|sql|toml|ts|tsx|wasm|yaml|yml)$/i;
+
 function changedFilesSinceRef(cwd: string, sourceRef: string) {
-  const committed = run("git", ["diff", "--name-only", `${sourceRef}..HEAD`], { cwd })
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
-  const uncommitted = run("git", ["status", "--porcelain"], { cwd })
-    .split("\n")
-    .map((line) => line.trim())
-    .map((line) => line.replace(/^.. /, ""))
-    .map((line) => line.split(" -> ").pop())
-    .filter(Boolean);
-  return uniqueStrings([...committed, ...uncommitted]);
+  const committed = diffNameStatusPaths(
+    run("git", ["diff", "--name-status", "--find-renames", `${sourceRef}..HEAD`], { cwd }),
+  );
+  const uncommitted = porcelainChangedPaths(run("git", ["status", "--porcelain"], { cwd }));
+  return uniqueStrings([...committed, ...uncommitted].map(normalizeRepoRelativePath));
+}
+
+function diffNameStatusPaths(output: string) {
+  const files: string[] = [];
+  for (const rawLine of output.split("\n")) {
+    const line = rawLine.replace(/\r$/, "");
+    if (!line) continue;
+    const parts = line.split("\t");
+    if (parts.length < 2) continue;
+    for (const part of parts.slice(1)) {
+      if (part) files.push(part);
+    }
+  }
+  return files;
+}
+
+function porcelainChangedPaths(output: string) {
+  const files: string[] = [];
+  for (const rawLine of output.split("\n")) {
+    const line = rawLine.replace(/\r$/, "");
+    if (line.length < 4) continue;
+    const body = line.slice(3);
+    if (!body) continue;
+    const renamed = body.split(" -> ");
+    if (renamed.length > 1) {
+      files.push(...renamed);
+      continue;
+    }
+    files.push(body);
+  }
+  return files;
+}
+
+function normalizeRepoRelativePath(filePath: string) {
+  const file = String(filePath ?? "")
+    .trim()
+    .replaceAll("\\", "/");
+  if (!file || file.includes("\0")) return "";
+  if (file.startsWith("/") || /^[A-Za-z]:\//.test(file)) return "";
+  const parts = file.split("/");
+  if (parts.some((part) => part === "..")) return "";
+  return parts.filter((part) => part !== "" && part !== ".").join("/");
 }
 
 function isDocsOnlyRepairDeltaFile(filePath: string) {
-  const file = String(filePath ?? "").trim();
+  const file = normalizeRepoRelativePath(filePath);
   if (!file) return false;
+  if (NON_DOC_REPAIR_DELTA_FILE.test(file)) return false;
   if (file === "CHANGELOG.md") return true;
   if (file.startsWith("docs/")) return true;
   if (/^(?:README|CONTRIBUTING|SECURITY|SUPPORT|CODE_OF_CONDUCT)\.md$/i.test(file)) return true;

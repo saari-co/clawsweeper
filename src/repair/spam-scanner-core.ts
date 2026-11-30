@@ -151,6 +151,62 @@ export function shouldSendToCheapModel(comment: SpamScanComment, trustedBots = n
   return deterministicSpamSignals(comment).candidate;
 }
 
+export function planSpamCommentFetches({
+  commentIds,
+  reviewCommentIds,
+}: {
+  commentIds: ReadonlySet<number>;
+  reviewCommentIds: ReadonlySet<number>;
+}) {
+  const exact = commentIds.size > 0 || reviewCommentIds.size > 0;
+  return {
+    exact,
+    includeBroadIssueComments: !exact,
+    includeBroadReviewComments: !exact,
+  };
+}
+
+export function selectSpamScanComments({
+  comments,
+  commentIds,
+  reviewCommentIds,
+  maxComments,
+  processedCommentVersionKeys = new Set<string>(),
+  trustedBots = new Set<string>(),
+}: {
+  comments: SpamScanComment[];
+  commentIds: ReadonlySet<number>;
+  reviewCommentIds: ReadonlySet<number>;
+  maxComments: number;
+  processedCommentVersionKeys?: ReadonlySet<string>;
+  trustedBots?: ReadonlySet<string>;
+}) {
+  const fetchPlan = planSpamCommentFetches({ commentIds, reviewCommentIds });
+  if (!fetchPlan.exact) {
+    return prioritizeSpamScanComments({
+      comments,
+      maxComments,
+      processedCommentVersionKeys,
+      trustedBots,
+    });
+  }
+  return comments
+    .filter((comment) => requestedSpamComment(comment, commentIds, reviewCommentIds))
+    .slice(0, maxComments);
+}
+
+function requestedSpamComment(
+  comment: SpamScanComment,
+  commentIds: ReadonlySet<number>,
+  reviewCommentIds: ReadonlySet<number>,
+) {
+  const id = Number(comment.id);
+  if (!Number.isInteger(id) || id <= 0) return false;
+  if (comment.kind === "issue_comment") return commentIds.has(id);
+  if (comment.kind === "pull_request_review_comment") return reviewCommentIds.has(id);
+  return false;
+}
+
 export function prioritizeSpamScanComments({
   comments,
   maxComments,

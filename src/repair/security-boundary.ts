@@ -11,3 +11,10 @@ export function hasSecurityRepairOptInLabel(labels: Iterable<unknown> | null | u
   }
   return false;
 }
+
+// Temporary execute windows must close again. An unset gate is closed; writing
+// "1" back leaves CLAWSWEEPER_ALLOW_EXECUTE open after --open-execute-window.
+export function restoredAutomationGateValue(previous: unknown): string {
+  if (typeof previous === "string" && previous !== "") return previous;
+  return "0";
+}

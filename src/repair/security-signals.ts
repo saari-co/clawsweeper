@@ -99,7 +99,12 @@ function containsAdvisoryIdentifier(value: string) {
 }
 
 function normalizeToken(value: string) {
-  return value.toLowerCase().replace(/\s+/g, " ").trim();
+  return value
+    .toLowerCase()
+    .replace(/[\u200B-\u200D\uFEFF]/g, "")
+    .replace(/[\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]/g, "-")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function flattenSecurityText(value: JsonValue): string[] {
