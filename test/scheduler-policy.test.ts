@@ -504,3 +504,30 @@ test("hot intake recency prefers newly updated or created issues", () => {
     Date.parse("2026-04-29T22:30:00Z"),
   );
 });
+
+test("scheduler capacity is a whole number and ignores non-finite limits", () => {
+  const now = Date.parse("2026-06-14T12:00:00Z");
+  const due = [1, 2, 3].map((number) => ({
+    item: item({ number, kind: "issue", createdAt: "2026-05-01T00:00:00Z" }),
+    bucket: "weekly_issue",
+  }));
+
+  assert.deepEqual(selectedNumbers(due, Number.NaN, now), []);
+  assert.deepEqual(selectedNumbers(due, 1.9, now), [1]);
+  assert.deepEqual(
+    backfilledNumbers(
+      [],
+      [
+        {
+          item: item({ number: 10, kind: "issue", createdAt: "2026-05-01T00:00:00Z" }),
+          bucket: "weekly_issue",
+        },
+      ],
+      Number.NaN,
+      5,
+    ),
+    [],
+  );
+  assert.equal(shouldStopSaturatedPlanScan({ dueCount: 1, capacity: 1.2 }), true);
+  assert.equal(shouldStopSaturatedPlanScan({ dueCount: 1, capacity: Number.NaN }), false);
+});

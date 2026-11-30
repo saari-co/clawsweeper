@@ -568,3 +568,25 @@ test("review prompt and schema document re-review continuity", () => {
   assert.match(prompt, /git diff <earlier-sha>\.\.HEAD -- <file>/);
   assert.match(schema, /"lateFinding"/);
 });
+
+test("review history uses the latest verdict marker when an earlier action marker has no sha", () => {
+  const body = [
+    "Codex review: needs changes before merge.",
+    "<!-- clawsweeper-action:fix-required item=101 -->",
+    "<!-- clawsweeper-verdict:needs-changes item=101 sha=realsha reviewed_at=2026-06-20T10:00:00.000Z -->",
+  ].join("\n");
+
+  assert.equal(reviewHistoryCycleFromCommentBody(body)?.sha, "realsha");
+  assert.equal(reviewHistoryCycleFromCommentBody(body)?.reviewedAt, "2026-06-20T10:00:00.000Z");
+});
+
+test("review history keeps the newest verdict sha when an older marker is still in the comment", () => {
+  const body = [
+    "Codex review: needs changes before merge.",
+    "<!-- clawsweeper-verdict:needs-changes item=101 sha=stale reviewed_at=2020-01-01T00:00:00.000Z -->",
+    "<!-- clawsweeper-verdict:needs-changes item=101 sha=fresh reviewed_at=2026-06-20T10:00:00.000Z -->",
+  ].join("\n");
+
+  assert.equal(reviewHistoryCycleFromCommentBody(body)?.sha, "fresh");
+  assert.equal(reviewHistoryCycleFromCommentBody(body)?.reviewedAt, "2026-06-20T10:00:00.000Z");
+});

@@ -372,14 +372,34 @@ function replacePacketFrontmatter(markdown: string, path: string, sha256: string
 
 function replaceFrontMatterValue(markdown: string, key: string, value: string): string {
   const line = `${key}: ${value}`;
-  const pattern = new RegExp(`^${escapeRegExp(key)}:\\s*.*$`, "m");
-  if (pattern.test(markdown)) return markdown.replace(pattern, line);
-  return markdown.replace(/^---\r?\n/, `---\n${line}\n`);
+  const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(markdown);
+  if (!match) return `---\n${line}\n---\n${markdown}`;
+  const block = match[1] ?? "";
+  const eol = block.includes("\r\n") ? "\r\n" : "\n";
+  const lines = block.split(/\r?\n/);
+  let replaced = false;
+  const next: string[] = [];
+  for (const entry of lines) {
+    const separator = entry.indexOf(":");
+    const isKey = separator > 0 && entry.slice(0, separator).trim() === key;
+    if (!isKey) {
+      next.push(entry);
+      continue;
+    }
+    if (!replaced) {
+      next.push(line);
+      replaced = true;
+    }
+  }
+  if (!replaced) next.push(line);
+  return `---${eol}${next.join(eol)}${eol}---${markdown.slice(match[0].length)}`;
 }
 
 function numberValue(value: string | undefined): number | null {
+  if (!value || !/^[1-9][0-9]*$/.test(value)) return null;
   const number = Number(value);
-  return Number.isInteger(number) && number > 0 ? number : null;
+  if (!Number.isSafeInteger(number) || String(number) !== value) return null;
+  return number;
 }
 
 function stringArrayValue(value: string | undefined): string[] {
@@ -433,8 +453,4 @@ function unquote(value: string): string {
 
 function repoRelativePath(repoRoot: string, path: string): string {
   return relative(repoRoot, path).replace(/\\/g, "/");
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }

@@ -182,6 +182,71 @@ test("decision packet sync writes pointers and removes stale generated state", (
   }
 });
 
+test("decision packet sync rejects unsafe integers instead of rounding the packet path", () => {
+  const root = mkdtempSync(tmpPrefix);
+  try {
+    const packetsDir = join(root, "records", "openclaw-clawsweeper", "decision-packets");
+    const reportPath = join(root, "records", "openclaw-clawsweeper", "items", "321.md");
+    const unsafe = "9007199254740993";
+    const result = syncDecisionPacketRecord({
+      markdown: decisionReport({
+        number: unsafe,
+        maintainer_decision: JSON.stringify(productDecision),
+      }),
+      reportPath,
+      packetsDir,
+      repoRoot: root,
+      generatedAt: "2026-06-23T12:00:00.000Z",
+    });
+
+    assert.equal(result.packet, null);
+    assert.equal(result.packetPath, undefined);
+    assert.equal(existsSync(join(packetsDir, "9007199254740992.json")), false);
+    assert.equal(existsSync(join(packetsDir, `${unsafe}.json`)), false);
+    assert.match(result.markdown, /^decision_packet_path: none$/m);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("decision packet sync collapses duplicate frontmatter pointers to the written packet", () => {
+  const root = mkdtempSync(tmpPrefix);
+  try {
+    const packetsDir = join(root, "records", "openclaw-clawsweeper", "decision-packets");
+    const reportPath = join(root, "records", "openclaw-clawsweeper", "items", "321.md");
+    const markdown = decisionReport({
+      maintainer_decision: JSON.stringify(productDecision),
+    }).replace(
+      "\n---\n",
+      [
+        "",
+        "decision_packet_path: none",
+        "decision_packet_sha256: none",
+        "decision_packet_path: records/evil.json",
+        "decision_packet_sha256: deadbeef",
+        "---",
+        "",
+      ].join("\n"),
+    );
+    const result = syncDecisionPacketRecord({
+      markdown,
+      reportPath,
+      packetsDir,
+      repoRoot: root,
+      generatedAt: "2026-06-23T12:00:00.000Z",
+    });
+
+    assert.deepEqual(result.markdown.match(/^decision_packet_path:.*$/gm), [
+      "decision_packet_path: records/openclaw-clawsweeper/decision-packets/321.json",
+    ]);
+    assert.equal(result.markdown.match(/^decision_packet_sha256:.*$/gm)?.length, 1);
+    assert.doesNotMatch(result.markdown, /records\/evil\.json/);
+    assert.doesNotMatch(result.markdown, /deadbeef/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 function decisionReport(overrides: Record<string, unknown> = {}): string {
   const frontmatter = {
     number: 321,

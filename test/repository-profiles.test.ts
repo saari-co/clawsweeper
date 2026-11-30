@@ -114,6 +114,22 @@ test("generic OpenClaw fallback keeps denied repositories unsupported", () => {
     () => repositoryProfileFor("openclaw/clawsweeper-state"),
     /Unsupported target repo: openclaw\/clawsweeper-state/,
   );
+  assert.throws(
+    () => repositoryProfileFor("openclaw/clawsweeper-state/"),
+    /Unsupported target repo: openclaw\/clawsweeper-state\//,
+  );
+  assert.throws(
+    () => repositoryProfileFor("openclaw/clawsweeper-state/extra"),
+    /Unsupported target repo: openclaw\/clawsweeper-state\/extra/,
+  );
+  assert.throws(
+    () => repositoryProfileFor("openclaw/.github/foo"),
+    /Unsupported target repo: openclaw\/\.github\/foo/,
+  );
+  assert.throws(
+    () => repositoryProfileFor("openclaw/.."),
+    /Unsupported target repo: openclaw\/\.\./,
+  );
 });
 
 test("generic fallback does not support repositories outside configured owners", () => {
