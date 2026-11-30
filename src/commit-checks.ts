@@ -101,18 +101,17 @@ function reportSummary(markdown: string, frontMatter: CommitReviewFrontMatter): 
 
 function checkRunsForCommit(targetRepo: string, sha: string, name: string): { id?: number }[] {
   const encodedName = encodeURIComponent(name);
-  try {
-    const raw = run("gh", [
-      "api",
-      `repos/${targetRepo}/commits/${sha}/check-runs?check_name=${encodedName}`,
-      "--jq",
-      ".check_runs",
-    ]);
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed) ? (parsed as { id?: number }[]) : [];
-  } catch {
-    return [];
+  const raw = run("gh", [
+    "api",
+    `repos/${targetRepo}/commits/${sha}/check-runs?check_name=${encodedName}`,
+    "--jq",
+    ".check_runs",
+  ]);
+  const parsed = JSON.parse(raw) as unknown;
+  if (!Array.isArray(parsed)) {
+    throw new Error(`GitHub check-run list for ${sha} was not a JSON array.`);
   }
+  return parsed as { id?: number }[];
 }
 
 export function publishCheckFromReport(options: PublishCheckOptions): void {

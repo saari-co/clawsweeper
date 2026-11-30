@@ -7,7 +7,7 @@ import {
   DEFAULT_CODEX_OUTPUT_FILE_BYTES,
   DEFAULT_CODEX_OUTPUT_TAIL_BYTES,
 } from "./codex-output-capture.js";
-import { codexProcessCommand } from "./codex-spawn.js";
+import { codexProcessCommand, isCodexPipeShutdownError } from "./codex-spawn.js";
 
 export { codexProcessCommand, codexSpawnInvocation } from "./codex-spawn.js";
 
@@ -110,8 +110,13 @@ export function runCodexProcess(options: {
       timeout: options.timeoutMs + 10_000,
     });
     if (existsSync(resultPath)) {
-      const result = deserializeProcessResult(JSON.parse(readFileSync(resultPath, "utf8")));
-      return worker.error ? { ...result, error: worker.error } : result;
+      const result = withoutPipeShutdownError(
+        deserializeProcessResult(JSON.parse(readFileSync(resultPath, "utf8"))),
+      );
+      if (worker.error && !isCodexPipeShutdownError(worker.error)) {
+        return { ...result, error: worker.error };
+      }
+      return result;
     }
     if (worker.error) return failedProcessResult(worker.error, worker.status, worker.signal);
     return failedProcessResult(
@@ -150,6 +155,16 @@ function failedProcessResult(
   signal: NodeJS.Signals | null = null,
 ): CodexProcessResult {
   return { status, signal, error, stdout: "", stderr: "" };
+}
+
+function withoutPipeShutdownError(result: CodexProcessResult): CodexProcessResult {
+  if (!isCodexPipeShutdownError(result.error)) return result;
+  return {
+    status: result.status,
+    signal: result.signal,
+    stdout: result.stdout,
+    stderr: result.stderr,
+  };
 }
 
 function deserializeProcessResult(value: SerializedCodexProcessResult): CodexProcessResult {

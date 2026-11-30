@@ -88,10 +88,12 @@ const child = spawnCodex(
 const pending = new Map<
   number,
   {
+    method: string;
     resolve: (value: Record<string, unknown>) => void;
     reject: (error: Error) => void;
   }
 >();
+const queuedTurnNotifications: RpcMessage[] = [];
 let requestId = 0;
 let spawnError: Error | undefined;
 let timeoutError: Error | undefined;
@@ -112,6 +114,7 @@ const timeout = setTimeout(() => {
 }, options.timeoutMs);
 
 child.stderr.on("data", (chunk: Buffer) => appendCodexOutputCapture(stderr, chunk));
+child.stdin.on("error", () => {});
 child.once("error", (error) => {
   spawnError = error;
   void finish(1, null, error);
@@ -220,6 +223,7 @@ async function resumeThread(previousThreadId: string): Promise<Record<string, un
 }
 
 async function handleRpcMessage(message: RpcMessage): Promise<void> {
+  if (settled) return;
   if (typeof message.id === "number") {
     const waiter = pending.get(message.id);
     if (!waiter) return;
@@ -228,11 +232,52 @@ async function handleRpcMessage(message: RpcMessage): Promise<void> {
       waiter.reject(
         new Error(message.error.message ?? `JSON-RPC error ${message.error.code ?? ""}`),
       );
-    } else {
-      waiter.resolve(message.result ?? {});
+      return;
+    }
+    const result = message.result ?? {};
+    if (waiter.method === "turn/start") {
+      turnId = stringAt(result, ["turn", "id"]);
+      finalMessage = "";
+      turnStatus = "";
+      const queued = queuedTurnNotifications.splice(0);
+      waiter.resolve(result);
+      for (const event of queued) {
+        if (settled) return;
+        await handleTurnNotification(event);
+      }
+      return;
+    }
+    waiter.resolve(result);
+    return;
+  }
+  if (!isTurnNotification(message)) return;
+  if (!turnId) {
+    if ([...pending.values()].some((waiter) => waiter.method === "turn/start")) {
+      queuedTurnNotifications.push(message);
     }
     return;
   }
+  await handleTurnNotification(message);
+}
+
+function isTurnNotification(message: RpcMessage): boolean {
+  return (
+    message.method === "item/agentMessage/delta" ||
+    message.method === "item/completed" ||
+    message.method === "turn/completed"
+  );
+}
+
+function notificationTurnId(message: RpcMessage): string {
+  if (message.method === "turn/completed") return stringAt(message.params, ["turn", "id"]);
+  const value = message.params?.turnId;
+  return typeof value === "string" ? value : "";
+}
+
+async function handleTurnNotification(message: RpcMessage): Promise<void> {
+  if (!turnId || settled) return;
+  const eventTurnId = notificationTurnId(message);
+  if (eventTurnId && eventTurnId !== turnId) return;
   if (message.method === "item/agentMessage/delta") {
     const delta = typeof message.params?.delta === "string" ? message.params.delta : "";
     terminalWrite(delta);
@@ -247,7 +292,7 @@ async function handleRpcMessage(message: RpcMessage): Promise<void> {
   }
   if (message.method !== "turn/completed") return;
   const turn = recordAt(message.params, ["turn"]);
-  if (turnId && turn?.id !== turnId) return;
+  if (turn?.id !== turnId) return;
   turnStatus = typeof turn?.status === "string" ? turn.status : "";
   const failed = turnStatus !== "completed";
   if (execOptions.outputLastMessagePath && finalMessage) {
@@ -271,11 +316,17 @@ function request(
   params: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
   const id = ++requestId;
-  child.stdin.write(`${JSON.stringify({ method, id, params })}\n`);
-  return new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
+  const promise = new Promise<Record<string, unknown>>((resolve, reject) => {
+    pending.set(id, { method, resolve, reject });
+  });
+  if (!child.stdin.writableEnded) {
+    child.stdin.write(`${JSON.stringify({ method, id, params })}\n`);
+  }
+  return promise;
 }
 
 function notify(method: string): void {
+  if (child.stdin.writableEnded) return;
   child.stdin.write(`${JSON.stringify({ method })}\n`);
 }
 

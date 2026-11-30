@@ -22,7 +22,7 @@ import { safeOutputTail } from "./clawsweeper-text.js";
 import { codexEnv, codexLoginConfig, codexModelArgs, PUBLIC_CODEX_MODEL } from "./codex-env.js";
 import { codexProcessErrorCode, runCodexProcess } from "./codex-process.js";
 import { runText } from "./command.js";
-import { ghRetryKind, ghRetryWaitMs } from "./github-retry.js";
+import { ghRetryKind, ghRetryWaitMs, shouldRetryGhCommand } from "./github-retry.js";
 import {
   configuredRepositoryProfileFor,
   DEFAULT_TARGET_REPO,
@@ -867,7 +867,7 @@ function dispatchCommitFinding(options: {
 
     const error = dispatchFailureError(options, result);
     const retryKind = ghRetryKind(error);
-    if (attempt >= maxAttempts - 1 || retryKind === "none") throw error;
+    if (attempt >= maxAttempts - 1 || !shouldRetryGhCommand(commandArgs, error)) throw error;
 
     const waitMs = ghRetryWaitMs(retryKind, attempt);
     console.warn(
