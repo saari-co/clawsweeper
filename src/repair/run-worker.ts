@@ -30,6 +30,7 @@ import {
   repairCodexServiceTier,
 } from "./process-env.js";
 import { sanitizeResultEvidence } from "./url-safety.js";
+import { fencedBlock } from "./text-utils.js";
 
 const args = parseArgs(process.argv.slice(2));
 const jobPath = args._[0];
@@ -367,19 +368,13 @@ async function repairResultIfNeeded() {
       "If a validator failure reveals that an action is not safely repairable from the provided artifacts, downgrade only that action to a non-mutating `keep_related`, `keep_independent`, blocked fix-first action, or `needs_human` with exact evidence.",
       "",
       "## Validator output",
-      "```json",
-      (review.stdout || review.stderr || "").trim(),
-      "```",
+      fencedBlock((review.stdout || review.stderr || "").trim(), "json"),
       "",
       "## Current result JSON",
-      "```json",
-      fs.readFileSync(beforePath, "utf8").trim(),
-      "```",
+      fencedBlock(fs.readFileSync(beforePath, "utf8").trim(), "json"),
       "",
       "## Original worker prompt",
-      "```md",
-      prompt,
-      "```",
+      fencedBlock(prompt, "md"),
     ].join("\n");
 
     const repair = await runCodex({

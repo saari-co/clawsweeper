@@ -1,5 +1,6 @@
 import type { LooseRecord } from "./json-types.js";
 import { ghStdoutFromError, ghText } from "./github-cli.js";
+import { isSafeGithubRepo } from "./text-utils.js";
 
 export type GithubRef = {
   repo: string;
@@ -100,31 +101,17 @@ export function githubIssueInfo(rows: LooseRecord[]): Map<string, GithubIssueInf
 }
 
 export function parseGithubPullRef(defaultRepo: string, value: unknown): GithubRef | null {
-  const text = String(value ?? "").trim();
-  if (!text) return null;
-  let match = text.match(/^#?(\d+)$/);
-  if (match && defaultRepo) return { repo: defaultRepo, number: match[1] ?? "" };
-  match = text.match(/^([^/\s]+\/[^#\s]+)#(\d+)$/);
-  if (match) return { repo: match[1] ?? "", number: match[2] ?? "" };
-  match = text.match(/github\.com\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)/);
-  if (match) return { repo: `${match[1]}/${match[2]}`, number: match[3] ?? "" };
-  return null;
+  return parseGithubRef(defaultRepo, value, "pull");
 }
 
 export function parseGithubIssueRef(defaultRepo: string, value: unknown): GithubRef | null {
-  const text = String(value ?? "").trim();
-  if (!text) return null;
-  let match = text.match(/^#?(\d+)$/);
-  if (match && defaultRepo) return { repo: defaultRepo, number: match[1] ?? "" };
-  match = text.match(/^([^/\s]+\/[^#\s]+)#(\d+)$/);
-  if (match) return { repo: match[1] ?? "", number: match[2] ?? "" };
-  match = text.match(/github\.com\/([^/\s]+)\/([^/\s]+)\/(?:issues|pull)\/(\d+)/);
-  if (match) return { repo: `${match[1]}/${match[2]}`, number: match[3] ?? "" };
-  return null;
+  return parseGithubRef(defaultRepo, value, "issue");
 }
 
 export function isPullUrl(value: unknown): boolean {
-  return /github\.com\/[^/\s]+\/[^/\s]+\/pull\/\d+/.test(String(value ?? ""));
+  const match = String(value ?? "").match(/github\.com\/([^/\s]+)\/([^/\s]+)\/pull\/\d+/);
+  if (!match) return false;
+  return isSafeGithubRepo(`${match[1]}/${match[2]}`);
 }
 
 export function normalizePullState(state: unknown): string | null {
@@ -133,15 +120,11 @@ export function normalizePullState(state: unknown): string | null {
 }
 
 export function githubPullUrl(repo: string, ref: unknown): string {
-  const number = String(ref ?? "").replace(/^#/, "");
-  if (!/^\d+$/.test(number) || !repo) return "";
-  return `https://github.com/${repo}/pull/${number}`;
+  return githubItemUrl(repo, ref, "pull");
 }
 
 export function githubIssueUrl(repo: string, ref: unknown): string {
-  const number = String(ref ?? "").replace(/^#/, "");
-  if (!/^\d+$/.test(number) || !repo) return "";
-  return `https://github.com/${repo}/issues/${number}`;
+  return githubItemUrl(repo, ref, "issues");
 }
 
 export function earlierIso(left: unknown, right: unknown): unknown {
@@ -150,10 +133,41 @@ export function earlierIso(left: unknown, right: unknown): unknown {
   return String(left).localeCompare(String(right)) <= 0 ? left : right;
 }
 
+function parseGithubRef(
+  defaultRepo: string,
+  value: unknown,
+  kind: "pull" | "issue",
+): GithubRef | null {
+  const text = String(value ?? "").trim();
+  if (!text) return null;
+  const shorthand = text.match(/^#?(\d+)$/);
+  if (shorthand) return githubRef(defaultRepo, shorthand[1] ?? "");
+  const named = text.match(/^([^/\s]+\/[^#\s]+)#(\d+)$/);
+  if (named) return githubRef(named[1] ?? "", named[2] ?? "");
+  const pathKind = kind === "pull" ? "pull" : "(?:issues|pull)";
+  const url = text.match(new RegExp(`github\\.com\\/([^/\\s]+)\\/([^/\\s]+)\\/${pathKind}\\/(\\d+)`));
+  if (url) return githubRef(`${url[1]}/${url[2]}`, url[3] ?? "");
+  return null;
+}
+
+function githubRef(repo: string, number: string): GithubRef | null {
+  if (!isSafeGithubRepo(repo) || !/^[0-9]+$/.test(number)) return null;
+  return { repo, number };
+}
+
+function githubItemUrl(repo: string, ref: unknown, kind: "pull" | "issues"): string {
+  const number = String(ref ?? "").replace(/^#/, "");
+  if (!/^[0-9]+$/.test(number) || !isSafeGithubRepo(repo)) return "";
+  return `https://github.com/${repo}/${kind}/${number}`;
+}
+
 function githubIssueInfoBatch(repo: string, numbers: string[]): Map<string, GithubIssueInfo> {
+  const safeNumbers = numbers.filter((number) => /^[0-9]+$/.test(number));
   const [owner, name] = String(repo).split("/");
-  if (!owner || !name || numbers.length === 0) return new Map<string, GithubIssueInfo>();
-  const fields = numbers
+  if (!isSafeGithubRepo(repo) || !owner || !name || safeNumbers.length === 0) {
+    return new Map<string, GithubIssueInfo>();
+  }
+  const fields = safeNumbers
     .map(
       (number: string, index: number) =>
         `i${index}: issueOrPullRequest(number: ${Number(number)}) { __typename ... on Issue { number title state closedAt url } ... on PullRequest { number title state closedAt merged mergedAt url } }`,
@@ -166,7 +180,7 @@ function githubIssueInfoBatch(repo: string, numbers: string[]): Map<string, Gith
   if (!data) return new Map<string, GithubIssueInfo>();
   const repository = data?.data?.repository ?? {};
   const out = new Map<string, GithubIssueInfo>();
-  numbers.forEach((number: string, index: number) => {
+  safeNumbers.forEach((number: string, index: number) => {
     const info = repository[`i${index}`];
     if (!info) return;
     out.set(`${repo}#${number}`, {
@@ -183,9 +197,12 @@ function githubIssueInfoBatch(repo: string, numbers: string[]): Map<string, Gith
 }
 
 function githubPullInfoBatch(repo: string, numbers: string[]): Map<string, GithubPullInfo> {
+  const safeNumbers = numbers.filter((number) => /^[0-9]+$/.test(number));
   const [owner, name] = String(repo).split("/");
-  if (!owner || !name || numbers.length === 0) return new Map<string, GithubPullInfo>();
-  const fields = numbers
+  if (!isSafeGithubRepo(repo) || !owner || !name || safeNumbers.length === 0) {
+    return new Map<string, GithubPullInfo>();
+  }
+  const fields = safeNumbers
     .map(
       (number: string, index: number) =>
         `p${index}: pullRequest(number: ${Number(number)}) { number title state merged mergedAt url }`,
@@ -198,7 +215,7 @@ function githubPullInfoBatch(repo: string, numbers: string[]): Map<string, Githu
   if (!data) return new Map<string, GithubPullInfo>();
   const repository = data?.data?.repository ?? {};
   const out = new Map<string, GithubPullInfo>();
-  numbers.forEach((number: string, index: number) => {
+  safeNumbers.forEach((number: string, index: number) => {
     const info = repository[`p${index}`];
     if (!info) return;
     out.set(`${repo}#${number}`, {

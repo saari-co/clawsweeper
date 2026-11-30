@@ -93,8 +93,16 @@ export function validateRepairContractShape(fixArtifact: LooseRecord): string[] 
 }
 
 function changedFileMatchesContract(changedFile: string, expected: string): boolean {
-  const prefix = expected.replace(/\/$/, "");
-  return changedFile === expected || changedFile.startsWith(`${prefix}/`);
+  const prefix = expected.replace(/\/+$/, "");
+  if (changedFile === expected || changedFile === prefix) return true;
+  if (!repairContractPathIsDirectory(expected) || prefix.length === 0) return false;
+  return changedFile.startsWith(`${prefix}/`);
+}
+
+function repairContractPathIsDirectory(expected: string): boolean {
+  if (expected.endsWith("/")) return true;
+  const segment = expected.split("/").pop() ?? "";
+  return !segment.includes(".");
 }
 
 function normalizeRepairContractPath(value: JsonValue): string {

@@ -20,6 +20,11 @@ const stuckDir = path.resolve(
 const reportPath = path.resolve(
   String(args.report ?? path.join(repoRoot(), "results", "openclaw-job-sweep.json")),
 );
+const runsDir = path.resolve(
+  typeof args["runs-dir"] === "string" && args["runs-dir"].trim()
+    ? args["runs-dir"]
+    : path.join(repoRoot(), "results", "runs"),
+);
 const live = Boolean(args.live);
 const applyDeleteTests = Boolean(args["apply-delete-tests"]);
 const applyOutbox = Boolean(args["apply-outbox"]);
@@ -161,6 +166,7 @@ function isExampleJob(job: LooseRecord) {
 function needsRequeue(record: LooseRecord) {
   if (["failure", "cancelled", "timed_out"].includes(String(record.workflow_conclusion ?? "")))
     return true;
+  if (["blocked", "failed"].includes(String(record.result_status ?? ""))) return true;
   if (
     (record.fix_actions ?? []).some((action: JsonValue) =>
       ["failed", "blocked"].includes(String(action.status ?? "")),
@@ -180,6 +186,9 @@ function needsRequeue(record: LooseRecord) {
 function requeueReason(record: LooseRecord) {
   if (["failure", "cancelled", "timed_out"].includes(String(record.workflow_conclusion ?? ""))) {
     return `latest workflow conclusion is ${record.workflow_conclusion}`;
+  }
+  if (["blocked", "failed"].includes(String(record.result_status ?? ""))) {
+    return `latest result status is ${record.result_status}`;
   }
   if (
     (record.fix_actions ?? []).some((action: JsonValue) =>
@@ -222,7 +231,7 @@ function applyActions(classifiedRows: JsonValue) {
 }
 
 function readRunRecords() {
-  const dir = path.join(repoRoot(), "results", "runs");
+  const dir = runsDir;
   if (!fs.existsSync(dir)) return [];
   return fs
     .readdirSync(dir)

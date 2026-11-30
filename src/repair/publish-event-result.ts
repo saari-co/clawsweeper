@@ -20,6 +20,7 @@ import {
   syncPublishPaths,
 } from "./git-publish.js";
 import { isJsonObject } from "./json-types.js";
+import { isSafeGithubRepo } from "./text-utils.js";
 
 type ApplyAction = {
   action: string;
@@ -40,6 +41,8 @@ await publishEventResult(options);
 async function publishEventResult(options: EventOptions): Promise<void> {
   validateTargetRepo(options.targetRepo);
   validateItemNumber(options.itemNumber);
+  options.closeReasons = normalizeCloseReasons(options.closeReasons);
+  options.minAgeMinutes = normalizeMinAgeMinutes(options.minAgeMinutes);
   const repository = process.env.GITHUB_REPOSITORY;
   const repoToken = process.env.REPO_TOKEN;
   if (!publishRoot() && repository && repoToken) setTokenOrigin(repoToken, repository);
@@ -242,9 +245,26 @@ function writeSummary({
 }
 
 function validateTargetRepo(targetRepo: string): void {
-  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(targetRepo)) {
+  if (!isSafeGithubRepo(targetRepo)) {
     throw new Error(`Invalid target repo: ${targetRepo}`);
   }
+}
+
+function normalizeCloseReasons(closeReasons: string): string {
+  const parts = closeReasons.split(",").map((part) => part.trim());
+  if (parts.length === 1 && parts[0] === "all") return "all";
+  if (parts.length === 0 || parts.some((part) => !/^[a-z0-9_]+$/.test(part))) {
+    throw new Error(`Invalid close reasons: ${closeReasons}`);
+  }
+  return parts.join(",");
+}
+
+function normalizeMinAgeMinutes(value: string): string {
+  const trimmed = value.trim();
+  if (!/^(0|[1-9][0-9]{0,6})$/.test(trimmed)) {
+    throw new Error(`Invalid min age minutes: ${value}`);
+  }
+  return trimmed;
 }
 
 function validateItemNumber(itemNumber: string): void {
