@@ -106,6 +106,15 @@ class MemoryDurableStorage {
   }
 }
 
+// Durable Object storage.get returns an isolated clone. Sharing the stored
+// object would hide alarm snapshots that diverge across an awaited dispatch.
+class CloningDurableStorage extends MemoryDurableStorage {
+  async get(key: string) {
+    const value = await super.get(key);
+    return value === undefined ? undefined : structuredClone(value);
+  }
+}
+
 class MemoryDurableNamespace {
   private stub;
 
@@ -614,6 +623,188 @@ test("exact-review queue retries dispatch failures and reclaims an unclaimed lea
       { pending: 0, dispatching: 1, leased: 0 },
     );
     assert.equal(dispatchAttempts, 3);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("exact-review alarm keeps claims and newer revisions that land during dispatch", async () => {
+  const originalFetch = globalThis.fetch;
+  const storage = new CloningDurableStorage();
+  const { privateKey } = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    publicKeyEncoding: { type: "spki", format: "pem" },
+  });
+  let queue: ExactReviewQueue;
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/repos/openclaw/clawsweeper/installation")
+      return jsonResponse({ id: 999 });
+    if (url.pathname === "/app/installations/999/access_tokens")
+      return jsonResponse({ token: "dispatch-token" });
+    if (url.pathname === "/repos/openclaw/clawsweeper/dispatches") {
+      const payload = JSON.parse(String(init?.body));
+      const leaseId = String(payload.client_payload.queue_lease_id || "");
+      assert.equal(
+        (await queue.fetch(buildExactReviewQueueRequest("delivery-edited", 597, "edited"))).status,
+        202,
+      );
+      const claimed = await queue.fetch(
+        new Request("https://clawsweeper-exact-review-queue/claim", {
+          method: "POST",
+          body: JSON.stringify({ lease_id: leaseId, run_id: "100" }),
+        }),
+      );
+      assert.equal(claimed.status, 200);
+      return new Response(null, { status: 204 });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  };
+
+  try {
+    queue = new ExactReviewQueue(
+      { storage },
+      {
+        CLAWSWEEPER_APP_CLIENT_ID: "Iv23test",
+        CLAWSWEEPER_APP_PRIVATE_KEY: privateKey,
+      },
+    );
+    assert.equal(
+      (await queue.fetch(buildExactReviewQueueRequest("delivery-opened", 597, "opened"))).status,
+      202,
+    );
+    await queue.alarm();
+
+    const stored = (await storage.get("exact-review-queue")) as {
+      items: Record<string, Record<string, unknown>>;
+    };
+    const item = stored.items["openclaw/gogcli#597"];
+    assert.equal(item.state, "leased");
+    assert.equal(item.claimedRunId, "100");
+    assert.equal(item.revision, 2);
+    assert.equal((item.decision as { sourceAction: string }).sourceAction, "edited");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("exact-review alarm does not release or resurrect a lease settled during a failed dispatch", async () => {
+  const originalFetch = globalThis.fetch;
+  const storage = new CloningDurableStorage();
+  const { privateKey } = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    publicKeyEncoding: { type: "spki", format: "pem" },
+  });
+  let queue: ExactReviewQueue;
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/repos/openclaw/clawsweeper/installation")
+      return jsonResponse({ id: 999 });
+    if (url.pathname === "/app/installations/999/access_tokens")
+      return jsonResponse({ token: "dispatch-token" });
+    if (url.pathname === "/repos/openclaw/clawsweeper/dispatches") {
+      const payload = JSON.parse(String(init?.body));
+      const leaseId = String(payload.client_payload.queue_lease_id || "");
+      assert.equal(
+        (
+          await queue.fetch(
+            new Request("https://clawsweeper-exact-review-queue/claim", {
+              method: "POST",
+              body: JSON.stringify({ lease_id: leaseId, run_id: "100" }),
+            }),
+          )
+        ).status,
+        200,
+      );
+      assert.deepEqual(
+        await (
+          await queue.fetch(
+            new Request("https://clawsweeper-exact-review-queue/complete", {
+              method: "POST",
+              body: JSON.stringify({ lease_id: leaseId, run_id: "100" }),
+            }),
+          )
+        ).json(),
+        { ok: true, requeued: false },
+      );
+      return new Response(JSON.stringify({ message: "timeout after accept" }), { status: 500 });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  };
+
+  try {
+    queue = new ExactReviewQueue(
+      { storage },
+      {
+        CLAWSWEEPER_APP_CLIENT_ID: "Iv23test",
+        CLAWSWEEPER_APP_PRIVATE_KEY: privateKey,
+      },
+    );
+    assert.equal(
+      (await queue.fetch(buildExactReviewQueueRequest("delivery-opened", 597, "opened"))).status,
+      202,
+    );
+    await queue.alarm();
+
+    const stored = (await storage.get("exact-review-queue")) as {
+      items: Record<string, unknown>;
+    };
+    assert.equal(stored.items["openclaw/gogcli#597"], undefined);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("exact-review alarm keeps a newer decision when the in-flight dispatch fails", async () => {
+  const originalFetch = globalThis.fetch;
+  const storage = new CloningDurableStorage();
+  const { privateKey } = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    publicKeyEncoding: { type: "spki", format: "pem" },
+  });
+  let queue: ExactReviewQueue;
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/repos/openclaw/clawsweeper/installation")
+      return jsonResponse({ id: 999 });
+    if (url.pathname === "/app/installations/999/access_tokens")
+      return jsonResponse({ token: "dispatch-token" });
+    if (url.pathname === "/repos/openclaw/clawsweeper/dispatches") {
+      assert.equal(
+        (await queue.fetch(buildExactReviewQueueRequest("delivery-edited", 597, "edited"))).status,
+        202,
+      );
+      return new Response(JSON.stringify({ message: "rate limited" }), { status: 429 });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  };
+
+  try {
+    queue = new ExactReviewQueue(
+      { storage },
+      {
+        CLAWSWEEPER_APP_CLIENT_ID: "Iv23test",
+        CLAWSWEEPER_APP_PRIVATE_KEY: privateKey,
+      },
+    );
+    assert.equal(
+      (await queue.fetch(buildExactReviewQueueRequest("delivery-opened", 597, "opened"))).status,
+      202,
+    );
+    await queue.alarm();
+
+    const stored = (await storage.get("exact-review-queue")) as {
+      items: Record<string, Record<string, unknown>>;
+    };
+    const item = stored.items["openclaw/gogcli#597"];
+    assert.equal(item.state, "pending");
+    assert.equal(item.revision, 2);
+    assert.equal(item.attempts, 0);
+    assert.equal(item.leaseId, undefined);
+    assert.equal((item.decision as { sourceAction: string }).sourceAction, "edited");
   } finally {
     globalThis.fetch = originalFetch;
   }

@@ -102,6 +102,153 @@ test("dispatch receipt gate keeps a successfully executed worker as owner", () =
   );
 });
 
+test("dispatch receipt gate keeps an active owner hidden by a full first page", () => {
+  const binDir = mkdtempSync(join(tmpdir(), "dispatch-receipt-owner-"));
+  const gh = join(binDir, "gh");
+  const filler = Array.from({ length: 100 }, (_value, index) => ({
+    id: 1000 + index,
+    display_title: "other",
+    status: "completed",
+    conclusion: "success",
+  }));
+  writeFileSync(
+    gh,
+    `#!/bin/sh
+case "$*" in
+  *status=in_progress*)
+    printf '%s\\n' "$FAKE_ACTIVE_JSON"
+    ;;
+  *status=*)
+    printf '%s\\n' '{"workflow_runs":[]}'
+    ;;
+  *actions/workflows*)
+    printf '%s\\n' "$FAKE_RUNS_JSON"
+    ;;
+  *) echo "unexpected gh args: $*" >&2; exit 9 ;;
+esac
+`,
+  );
+  chmodSync(gh, 0o755);
+  try {
+    const result = execFileSync("bash", [SCRIPT, "assist.yml", EXPECTED_TITLE, "200", "assist"], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}`,
+        GITHUB_REPOSITORY: "openclaw/clawsweeper",
+        FAKE_RUNS_JSON: JSON.stringify({ workflow_runs: filler }),
+        FAKE_ACTIVE_JSON: JSON.stringify({
+          workflow_runs: [
+            { id: 101, display_title: EXPECTED_TITLE, status: "in_progress", conclusion: null },
+          ],
+        }),
+      },
+    }).trim();
+    assert.equal(result, "owner");
+  } finally {
+    rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
+test("dispatch receipt gate keeps a successful owner on the second run page", () => {
+  const binDir = mkdtempSync(join(tmpdir(), "dispatch-receipt-owner-"));
+  const gh = join(binDir, "gh");
+  const filler = Array.from({ length: 100 }, (_value, index) => ({
+    id: 1000 + index,
+    display_title: "other",
+    status: "completed",
+    conclusion: "failure",
+  }));
+  writeFileSync(
+    gh,
+    `#!/bin/sh
+case "$*" in
+  *status=*)
+    printf '%s\\n' '{"workflow_runs":[]}'
+    ;;
+  *actions/workflows/*page=2*)
+    printf '%s\\n' "$FAKE_PAGE_TWO_JSON"
+    ;;
+  *actions/workflows*)
+    printf '%s\\n' "$FAKE_RUNS_JSON"
+    ;;
+  *actions/runs/102/jobs*)
+    printf '%s\\n' "$FAKE_JOBS_JSON"
+    ;;
+  *) echo "unexpected gh args: $*" >&2; exit 9 ;;
+esac
+`,
+  );
+  chmodSync(gh, 0o755);
+  try {
+    const result = execFileSync("bash", [SCRIPT, "assist.yml", EXPECTED_TITLE, "200", "assist"], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}`,
+        GITHUB_REPOSITORY: "openclaw/clawsweeper",
+        FAKE_RUNS_JSON: JSON.stringify({ workflow_runs: filler }),
+        FAKE_PAGE_TWO_JSON: JSON.stringify({
+          workflow_runs: [
+            {
+              id: 102,
+              display_title: EXPECTED_TITLE,
+              status: "completed",
+              conclusion: "success",
+            },
+          ],
+        }),
+        FAKE_JOBS_JSON: JSON.stringify({ jobs: [{ name: "assist", conclusion: "success" }] }),
+      },
+    }).trim();
+    assert.equal(result, "owner");
+  } finally {
+    rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
+test("dispatch receipt gate fails closed when active run lookup stays truncated", () => {
+  const binDir = mkdtempSync(join(tmpdir(), "dispatch-receipt-owner-"));
+  const gh = join(binDir, "gh");
+  const filler = Array.from({ length: 100 }, (_value, index) => ({
+    id: 1000 + index,
+    display_title: "other",
+    status: "in_progress",
+    conclusion: null,
+  }));
+  writeFileSync(
+    gh,
+    `#!/bin/sh
+case "$*" in
+  *status=queued*)
+    printf '%s\\n' "$FAKE_ACTIVE_JSON"
+    ;;
+  *status=*)
+    printf '%s\\n' '{"workflow_runs":[]}'
+    ;;
+  *) echo "unexpected gh args: $*" >&2; exit 9 ;;
+esac
+`,
+  );
+  chmodSync(gh, 0o755);
+  try {
+    const result = spawnSync("bash", [SCRIPT, "assist.yml", EXPECTED_TITLE, "200", "assist"], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}`,
+        GITHUB_REPOSITORY: "openclaw/clawsweeper",
+        FAKE_ACTIVE_JSON: JSON.stringify({ workflow_runs: filler }),
+      },
+    });
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /truncated/);
+  } finally {
+    rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
 test("dispatch receipt gate fails closed when worker job verification fails", () => {
   const fixture = fixtureEnv({
     runs: [{ id: 102, display_title: EXPECTED_TITLE, status: "completed", conclusion: "success" }],

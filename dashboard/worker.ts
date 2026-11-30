@@ -480,40 +480,67 @@ export class ExactReviewQueue {
       admitted.push(item);
     }
 
+    const admittedWork: Array<{
+      leaseId: string;
+      decision: ExactReviewDecision;
+    }> = [];
     for (const item of admitted) {
+      const leaseId = crypto.randomUUID();
       item.state = "dispatching";
-      item.leaseId = crypto.randomUUID();
+      item.leaseId = leaseId;
       item.leaseRevision = item.revision;
       item.leaseExpiresAt = now + exactReviewDispatchLeaseMs(this.env);
       item.claimedRunId = undefined;
+      admittedWork.push({ leaseId, decision: { ...item.decision } });
       changed = true;
     }
     if (changed) await this.writeState(state);
 
-    if (admitted.length) {
+    if (admittedWork.length) {
       let token: string | null = null;
       try {
         token = await exactReviewDispatchToken(this.env);
       } catch {
         token = null;
       }
-      for (const item of admitted) {
+      for (const work of admittedWork) {
+        let dispatchError: unknown = null;
         try {
           if (!token) throw new Error("exact review dispatch token unavailable");
-          await dispatchClawsweeperItem({ token, decision: item.decision, leaseId: item.leaseId });
-        } catch {
-          clearExactReviewLease(item);
-          item.state = "pending";
-          item.attempts += 1;
-          item.nextAttemptAt = now + exactReviewRetryDelayMs(item.attempts);
-          item.updatedAt = now;
-          changed = true;
+          await dispatchClawsweeperItem({
+            token,
+            decision: work.decision,
+            leaseId: work.leaseId,
+          });
+        } catch (error) {
+          dispatchError = error;
         }
+        // Dispatch awaits GitHub. Claims, completions, and newer revisions can
+        // commit during that await, so never write the pre-dispatch snapshot.
+        if (dispatchError) await this.releaseUnclaimedDispatchLease(work.leaseId, Date.now());
       }
-      if (changed) await this.writeState(state);
     }
 
-    await this.scheduleNext(state, now);
+    await this.scheduleNext(await this.readState(), Date.now());
+  }
+
+  private async releaseUnclaimedDispatchLease(leaseId: string, now: number) {
+    const state = await this.readState();
+    const item = exactReviewItemForLease(state, leaseId);
+    // A runner claimed this lease, or a later alarm replaced it. Keep that state.
+    if (!item || item.claimedRunId) return;
+    const newerDecision = item.revision > Number(item.leaseRevision || 0);
+    clearExactReviewLease(item);
+    item.state = "pending";
+    item.updatedAt = now;
+    if (newerDecision) {
+      item.attempts = 0;
+      item.nextAttemptAt = now;
+    } else {
+      item.attempts += 1;
+      item.nextAttemptAt = now + exactReviewRetryDelayMs(item.attempts);
+    }
+    await this.writeState(state);
   }
 
   private async readState(): Promise<ExactReviewQueueState> {
