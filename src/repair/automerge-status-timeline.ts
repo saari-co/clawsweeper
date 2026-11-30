@@ -62,28 +62,33 @@ function renderTimelineEvent(event: LooseRecord): string {
   const runUrl = safeTimelineRunUrl(event.runUrl ?? event.run_url);
   const details = compact(event.details ?? event.detail ?? event.reason, 160);
   const eventMarker = `${EVENT_PREFIX}${id} -->`;
-  const row = [
-    "-",
-    at,
-    label,
-    head,
-    status ? `(${status})` : "",
-    duration ? `in ${duration}` : "",
-    runUrl ? `Run: ${runUrl}` : "",
-    details,
-  ]
-    .filter(Boolean)
-    .join(" ");
-  return `${eventMarker}\n${row}`;
+  const row = stripUntrustedHtmlComments(
+    [
+      "-",
+      at,
+      label,
+      head,
+      status ? `(${status})` : "",
+      duration ? `in ${duration}` : "",
+      runUrl ? `Run: ${runUrl}` : "",
+      details,
+    ]
+      .filter(Boolean)
+      .join(" "),
+  )
+    .replace(/\s+/g, " ")
+    .trim();
+  return `${eventMarker}${row ? `\n${row.startsWith("- ") ? row : `- ${row}`}` : ""}`;
 }
 
 function sanitizeTimelineRow(row: string): string {
   const id = timelineEventId(row);
   if (!id) return "";
-  const body = row
+  // Drop the structural event marker before stripping comments so the id survives.
+  const withoutMarker = row.replace(new RegExp(escapeRegExp(`${EVENT_PREFIX}${id} -->`), "g"), "");
+  const body = stripUntrustedHtmlComments(withoutMarker)
     .replace(/\r?\n/g, " ")
     .replace(/^\s*-\s*/, "")
-    .replace(new RegExp(escapeRegExp(`${EVENT_PREFIX}${id} -->`), "g"), "")
     .replace(
       /\s+Run:\s+https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/(?:pull|issues)\/\d+#issuecomment-\d+\b/gi,
       "",
@@ -96,11 +101,12 @@ function sanitizeTimelineRow(row: string): string {
 
 function safeTimelineRunUrl(value: JsonValue): string {
   const url = String(value ?? "").trim();
-  if (!url) return "";
+  if (!/^https:\/\/[^\s<>"']+$/i.test(url)) return "";
   if (
     /^https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/(?:pull|issues)\/\d+#issuecomment-\d+\b/i.test(url)
-  )
+  ) {
     return "";
+  }
   return url;
 }
 
@@ -152,8 +158,12 @@ function fullSha(value: JsonValue): string {
   return /^[0-9a-f]{7,40}$/i.test(text) ? text : "";
 }
 
+function stripUntrustedHtmlComments(value: string): string {
+  return value.replace(/<!--[\s\S]*?-->/g, "").replace(/<!--[\s\S]*$/g, "");
+}
+
 function compact(value: JsonValue, max: number): string {
-  const text = String(value ?? "")
+  const text = stripUntrustedHtmlComments(String(value ?? ""))
     .replace(/\s+/g, " ")
     .trim();
   if (!text) return "";
