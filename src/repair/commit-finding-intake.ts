@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import type { JsonValue, LooseRecord } from "./json-types.js";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -41,6 +42,10 @@ function prepare() {
   const defaultReportUrl = `https://github.com/${reportRepo}/blob/main/${reportPath}`;
   const dispatchReportUrl = stringArg("report-url", stringArg("report_url", ""));
   const reportUrl = isGithubUrl(dispatchReportUrl) ? dispatchReportUrl : defaultReportUrl;
+  assertSingleLine("target repo", targetRepo);
+  assertSingleLine("report repo", reportRepo);
+  assertSingleLine("report path", reportPath);
+  assertSingleLine("report url", reportUrl);
   const active = truthy(enabled);
   const reportRead: CommitFindingReportReadResult = active
     ? readReport({ reportRepo, reportPath })
@@ -181,7 +186,7 @@ function intakeDecision({ enabled, report, reportMarkdown }: LooseRecord) {
 }
 
 function writeJob(context: LooseRecord, reportMarkdown: JsonValue) {
-  const sanitizedReport = sanitizeReportMarkdown(reportMarkdown);
+  const includedReport = sanitizeReportMarkdown(reportMarkdown).trim().slice(0, 80_000);
   const body = `---
 repo: ${context.targetRepo}
 cluster_id: ${context.clusterId}
@@ -239,9 +244,7 @@ this lane.
 
 ## ClawSweeper Report
 
-\`\`\`md
-${sanitizedReport.trim().slice(0, 80_000)}
-\`\`\`
+${fencedMarkdownBlock(includedReport)}
 `;
   fs.mkdirSync(path.dirname(context.jobPath), { recursive: true });
   fs.writeFileSync(context.jobPath, body, "utf8");
@@ -662,13 +665,33 @@ function firstPostFlightTarget(report: LooseRecord) {
 
 function writeStepOutputs(values: LooseRecord) {
   const output = process.env.GITHUB_OUTPUT;
-  if (!output) return;
+  if (!output || !values || typeof values !== "object" || Array.isArray(values)) return;
   fs.appendFileSync(
     output,
     Object.entries(values)
-      .map(([key, value]: JsonValue[]) => `${key}=${value}\n`)
+      .map(([key, value]) => formatGitHubOutput(key, githubOutputText(value)))
       .join(""),
   );
+}
+
+function githubOutputText(value: JsonValue): string {
+  if (typeof value === "string") return value;
+  if (typeof value === "boolean" || typeof value === "number" || value === null) {
+    return String(value);
+  }
+  return JSON.stringify(value) ?? "";
+}
+
+function formatGitHubOutput(name: string, value: string): string {
+  if (!/^[A-Za-z0-9_]+$/.test(name)) {
+    throw new Error(`invalid GitHub output name: ${name}`);
+  }
+  if (!/[\r\n]/.test(value)) return `${name}=${value}\n`;
+  let delimiter = `ghadelim_${crypto.randomBytes(8).toString("hex")}`;
+  while (value.includes(delimiter)) {
+    delimiter = `ghadelim_${crypto.randomBytes(8).toString("hex")}`;
+  }
+  return `${name}<<${delimiter}\n${value}\n${delimiter}\n`;
 }
 
 function stringArg(name: string, fallback: JsonValue) {
@@ -705,6 +728,17 @@ function stripQuotes(value: JsonValue) {
     }
   }
   return trimmed;
+}
+
+function fencedMarkdownBlock(markdown: string): string {
+  const runs = markdown.match(/`{3,}/g) ?? [];
+  const longest = runs.reduce((max, run) => Math.max(max, run.length), 0);
+  const fence = "`".repeat(Math.max(3, longest + 1));
+  return `${fence}md\n${markdown}\n${fence}`;
+}
+
+function assertSingleLine(label: string, value: string) {
+  if (/[\r\n]/.test(value)) die(`${label} must be a single line`);
 }
 
 function sanitizeReportMarkdown(markdown: string) {
