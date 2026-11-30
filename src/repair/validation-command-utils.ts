@@ -134,7 +134,11 @@ export function parseAllowedValidationCommand(command: unknown): string[] {
   if (!executable || !isAllowedValidationExecutable(executable, parts)) {
     throw new Error(`unsupported validation command: ${text}`);
   }
-  if (hasUnsafePackageRunner(parts) || hasInlineInterpreterCode(parts)) {
+  if (
+    hasUnsafePackageRunner(parts) ||
+    hasInlineInterpreterCode(parts) ||
+    hasUnsafeExecutionEnvironment(parts)
+  ) {
     throw new Error(`unsafe validation command: ${text}`);
   }
   return parts;
@@ -385,6 +389,25 @@ function splitValidationCommand(text: string): string[] {
 
 function safeVariableExpansion(value: string) {
   return value.match(/^\$\{[A-Z_][A-Z0-9_]*(?::-[A-Za-z0-9_./:-]+)?\}/)?.[0] ?? "";
+}
+
+const UNSAFE_VALIDATION_ENV_NAME =
+  /^(?:GIT_EXTERNAL_DIFF|GIT_SSH_COMMAND|GIT_SSH|GIT_EXEC_PATH|GIT_CONFIG_COUNT|GIT_CONFIG_PARAMETERS|GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+|NODE_OPTIONS|LD_PRELOAD|DYLD_INSERT_LIBRARIES)$/;
+
+function hasUnsafeExecutionEnvironment(parts: readonly string[]) {
+  const commandParts = stripEnvPrefix(parts);
+  const prefixLength = parts.length - commandParts.length;
+  for (const part of parts.slice(0, prefixLength)) {
+    const name = String(part).split("=", 1)[0] ?? "";
+    if (UNSAFE_VALIDATION_ENV_NAME.test(name)) return true;
+  }
+  if (commandParts[0] !== "git") return false;
+  return commandParts.slice(1).some((arg) => isUnsafeGitConfigArg(String(arg)));
+}
+
+function isUnsafeGitConfigArg(arg: string) {
+  if (arg.startsWith("--")) return arg === "--config-env" || arg.startsWith("--config-env=");
+  return arg === "-c" || arg.startsWith("-c");
 }
 
 function isEnvAssignment(value: unknown) {

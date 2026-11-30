@@ -43,9 +43,8 @@ export function captureEventSnapshot(store: EventRecordStore): EventRecordPaths 
 
 export function applyEventSnapshot(paths: EventRecordPaths): EventSnapshotApplyResult {
   if (fs.existsSync(paths.snapshotClosed)) {
-    fs.mkdirSync(path.dirname(paths.closedRecord), { recursive: true });
+    installSnapshotFile(paths.snapshotClosed, paths.closedRecord);
     fs.rmSync(paths.itemRecord, { force: true });
-    fs.copyFileSync(paths.snapshotClosed, paths.closedRecord);
     return "closed";
   }
 
@@ -53,9 +52,20 @@ export function applyEventSnapshot(paths: EventRecordPaths): EventSnapshotApplyR
 
   if (fs.existsSync(paths.closedRecord)) return "remote-closed";
 
-  fs.mkdirSync(path.dirname(paths.itemRecord), { recursive: true });
-  fs.copyFileSync(paths.snapshotItem, paths.itemRecord);
+  installSnapshotFile(paths.snapshotItem, paths.itemRecord);
   return "open";
+}
+
+function installSnapshotFile(source: string, destination: string): void {
+  fs.mkdirSync(path.dirname(destination), { recursive: true });
+  const temp = `${destination}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
+  try {
+    fs.copyFileSync(source, temp);
+    fs.renameSync(temp, destination);
+  } catch (error) {
+    fs.rmSync(temp, { force: true });
+    throw error;
+  }
 }
 
 function copyIfExists(source: string, destination: string): void {

@@ -17,7 +17,12 @@ import {
 import { publishMainCommit, publishRoot } from "./git-publish.js";
 import { ghJson, ghJsonWithRetry, ghPaged, ghText } from "./github-cli.js";
 import { DEFAULT_TARGET_REPO, REPAIR_CLUSTER_WORKFLOW } from "./constants.js";
-import { writePayload } from "./comment-router-utils.js";
+import {
+  readAttemptLedger,
+  searchResultCoversAll,
+  writeJsonFileAtomic,
+  writePayload,
+} from "./comment-router-utils.js";
 import {
   DEFAULT_SELF_HEAL_HEAD_PREFIX,
   CLAWSWEEPER_SELF_REBASE_SOURCE,
@@ -119,25 +124,43 @@ if (writeReport) writeReports(report);
 console.log(JSON.stringify(report, null, 2));
 
 function listOpenPullRequests(targetRepo: string): LooseRecord[] {
-  const searchResults = ghJsonWithRetry<LooseRecord[]>(
-    [
-      "search",
-      "prs",
-      "--repo",
-      targetRepo,
-      "--author",
-      "app/clawsweeper",
-      "--state",
-      "open",
-      "--json",
-      "number,title,url,author,updatedAt",
-      "--limit",
-      "100",
-    ],
-    { attempts: 4 },
-  );
-  return searchResults.map((pull: LooseRecord) => ({
-    ...pull,
+  const pageSize = 100;
+  const maxPages = 10;
+  const items: LooseRecord[] = [];
+  let covered = false;
+  const query = `repo:${targetRepo} is:pr is:open author:app/clawsweeper`;
+  for (let page = 1; page <= maxPages; page += 1) {
+    const response = ghJsonWithRetry<LooseRecord>(
+      [
+        "api",
+        "--method",
+        "GET",
+        `search/issues?q=${encodeURIComponent(query)}&per_page=${pageSize}&page=${page}`,
+      ],
+      { attempts: 4 },
+    );
+    const pageItems = Array.isArray(response.items) ? response.items : [];
+    items.push(...pageItems);
+    const reachedEnd = pageItems.length < pageSize;
+    covered = searchResultCoversAll({
+      fetched: items.length,
+      totalCount: Number(response.total_count),
+      incomplete: response.incomplete_results === true,
+      reachedEnd,
+    });
+    if (covered || reachedEnd) break;
+  }
+  if (!covered) {
+    throw new Error(
+      `refusing to self-heal from a truncated pull request search for ${targetRepo}`,
+    );
+  }
+  return items.map((pull: LooseRecord) => ({
+    number: pull.number,
+    title: pull.title,
+    url: pull.html_url ?? pull.url,
+    author: pull.user ?? pull.author ?? null,
+    updatedAt: pull.updated_at ?? pull.updatedAt,
     ...fetchPullRequestView(targetRepo, pull.number),
   }));
 }
@@ -500,19 +523,11 @@ function summarizeCandidate(candidate: LooseRecord) {
 }
 
 function readLedger() {
-  const file = ledgerPath();
-  if (!fs.existsSync(file)) return { updated_at: null, attempts: [] };
-  try {
-    const data = JSON.parse(fs.readFileSync(file, "utf8"));
-    return { updated_at: data.updated_at ?? null, attempts: data.attempts ?? [] };
-  } catch {
-    return { updated_at: null, attempts: [] };
-  }
+  return readAttemptLedger(ledgerPath());
 }
 
 function writeLedger(ledger: LooseRecord) {
-  fs.mkdirSync(path.dirname(ledgerPath()), { recursive: true });
-  fs.writeFileSync(ledgerPath(), `${JSON.stringify(ledger, null, 2)}\n`);
+  writeJsonFileAtomic(ledgerPath(), ledger);
 }
 
 function ledgerPath() {

@@ -85,6 +85,7 @@ import {
 import { mergeAutomergeTimelineSection } from "./automerge-status-timeline.js";
 import {
   SUPERSEDED_RE_REVIEW_REASON,
+  actionJobsCoverRequestedPage,
   appendLedger,
   dispatchClaimDecision,
   dispatchClaimLookupKeys,
@@ -99,6 +100,7 @@ import {
   stripAnsi,
   supersededReReviewCommentVersions,
   summarizeChecks,
+  workflowRunHistoryCoversClaim,
   writeLedger,
   writePayload,
   writeReportFile,
@@ -425,8 +427,11 @@ function claimedDispatchState({
   const claim = priorDispatchClaim(command);
   if (!claim) return null;
   const runs: LooseRecord[] = [];
+  let reachedEnd = false;
+  const pageSize = 100;
+  const maxPages = 20;
   try {
-    for (let page = 1; page <= 3; page += 1) {
+    for (let page = 1; page <= maxPages; page += 1) {
       const response = ghJson<LooseRecord>(
         [
           "api",
@@ -438,7 +443,19 @@ function claimedDispatchState({
       );
       const pageRuns = Array.isArray(response.workflow_runs) ? response.workflow_runs : [];
       runs.push(...pageRuns);
-      if (pageRuns.length < 100) break;
+      if (pageRuns.length < pageSize) {
+        reachedEnd = true;
+        break;
+      }
+      if (
+        workflowRunHistoryCoversClaim({
+          runs,
+          claimedAt: claim.processed_at,
+          reachedEnd: false,
+        })
+      ) {
+        break;
+      }
     }
   } catch (error) {
     return {
@@ -463,11 +480,17 @@ function claimedDispatchState({
       reason: `waiting to verify the previous dispatch execution: ${compactText(ghErrorText(error), 300)}`,
     };
   }
+  const historyTruncated = !workflowRunHistoryCoversClaim({
+    runs,
+    claimedAt: claim.processed_at,
+    reachedEnd,
+  });
   const decision = dispatchClaimDecision({
     claim,
     runs: verifiedRuns,
     expectedTitle,
     graceMs: dispatchClaimGraceMs(),
+    historyTruncated,
   });
   if (decision.action === "dispatch") {
     refreshDispatchClaim(command);
@@ -527,14 +550,41 @@ function verifyDispatchExecutionRuns({
     if (!Number.isInteger(runId) || runId <= 0) {
       return { ...run, dispatch_execution_verified: false };
     }
-    const response = ghJson<LooseRecord>(
-      ["api", "--method", "GET", `repos/${repo}/actions/runs/${runId}/jobs?per_page=100`],
-      { env: dispatchTokenEnv() },
-    );
-    const jobs = Array.isArray(response.jobs) ? response.jobs : [];
+    const jobs: LooseRecord[] = [];
+    let jobsComplete = false;
+    let totalCount: number | null = null;
+    const jobPageSize = 100;
+    for (let page = 1; page <= 20; page += 1) {
+      const response = ghJson<LooseRecord>(
+        [
+          "api",
+          "--method",
+          "GET",
+          `repos/${repo}/actions/runs/${runId}/jobs?per_page=100&page=${page}`,
+        ],
+        { env: dispatchTokenEnv() },
+      );
+      const pageJobs = Array.isArray(response.jobs) ? response.jobs : [];
+      const reportedTotal = Number(response.total_count);
+      if (totalCount === null && Number.isFinite(reportedTotal)) totalCount = reportedTotal;
+      jobs.push(...pageJobs);
+      if (
+        actionJobsCoverRequestedPage({
+          fetched: jobs.length,
+          pageLength: pageJobs.length,
+          pageSize: jobPageSize,
+          totalCount,
+        })
+      ) {
+        jobsComplete = true;
+        break;
+      }
+    }
+    const verified = hasSuccessfulDispatchExecutionJob(jobs, requiredJobName);
     return {
       ...run,
-      dispatch_execution_verified: hasSuccessfulDispatchExecutionJob(jobs, requiredJobName),
+      dispatch_execution_verified: verified,
+      ...(verified || jobsComplete ? {} : { dispatch_execution_incomplete: true }),
     };
   });
 }

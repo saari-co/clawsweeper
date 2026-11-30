@@ -57,6 +57,32 @@ test("event record snapshots skip stale open snapshots when remote is already cl
   });
 });
 
+test("closed snapshot install failure keeps the open event record", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-event-records-"));
+  const store = {
+    targetRepo: "openclaw/openclaw",
+    itemNumber: "42",
+    snapshotDir: path.join(root, "snapshot"),
+  };
+
+  withCwd(root, () => {
+    const paths = eventRecordPaths(store);
+    resetEventSnapshot(store);
+    write(paths.itemRecord, "open\n");
+    write(paths.closedRecord, "closed\n");
+    const captured = captureEventSnapshot(store);
+    fs.rmSync(paths.closedRecord);
+    fs.mkdirSync(paths.closedRecord);
+
+    assert.throws(() => applyEventSnapshot(captured));
+    assert.equal(fs.readFileSync(paths.itemRecord, "utf8"), "open\n");
+    assert.equal(
+      fs.readdirSync(path.dirname(paths.closedRecord)).some((name) => name.includes(".tmp")),
+      false,
+    );
+  });
+});
+
 function withCwd(cwd, callback) {
   const previous = process.cwd();
   process.chdir(cwd);

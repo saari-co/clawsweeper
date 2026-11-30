@@ -538,6 +538,37 @@ test("validation preflight preserves scoped git diff checks", () => {
   );
 });
 
+test("validation parser rejects git config and dynamic-loader injection", () => {
+  for (const command of [
+    "GIT_EXTERNAL_DIFF=touch git diff",
+    "GIT_SSH_COMMAND=touch git diff",
+    "GIT_SSH=touch git diff",
+    "GIT_EXEC_PATH=/tmp/git git diff",
+    "GIT_CONFIG_PARAMETERS=diff.external=touch git diff",
+    "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=diff.external GIT_CONFIG_VALUE_0=touch git diff",
+    "git -c diff.external=touch diff",
+    "git --config-env=diff.external=touch diff",
+    "NODE_OPTIONS=--require=/tmp/x.cjs node --test test/example.test.ts",
+    "LD_PRELOAD=/tmp/x.so pnpm test src/foo.test.ts",
+    "DYLD_INSERT_LIBRARIES=/tmp/x.dylib pnpm test src/foo.test.ts",
+  ]) {
+    assert.throws(() => parseAllowedValidationCommand(command), /unsafe validation command/);
+  }
+
+  assert.deepEqual(
+    parseAllowedValidationCommand("git diff --check 0123456789abcdef0123456789abcdef01234567..HEAD"),
+    ["git", "diff", "--check", "0123456789abcdef0123456789abcdef01234567..HEAD"],
+  );
+  assert.deepEqual(parseAllowedValidationCommand("git diff --cached"), ["git", "diff", "--cached"]);
+  assert.deepEqual(parseAllowedValidationCommand("FOO=1 pnpm test:serial src/foo.test.ts"), [
+    "env",
+    "FOO=1",
+    "pnpm",
+    "test:serial",
+    "src/foo.test.ts",
+  ]);
+});
+
 test("adopted OpenClaw PR repairs validate changelog-only repair deltas without full changed gate", () => {
   const cwd = gitPackageFixture({ "check:changed": "node check.js" });
   fs.writeFileSync(path.join(cwd, "CHANGELOG.md"), "# Changelog\n");

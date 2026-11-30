@@ -44,6 +44,21 @@ test("sanitizeEvidenceText replaces non-github URLs with hostname-free placehold
   assert.doesNotMatch(cleaned, /https?:\/\//);
 });
 
+test("sanitizeEvidenceText rejects a github URL that embeds another http URL", () => {
+  const cleaned = sanitizeEvidenceText("see https://github.com/a?next=https://evil.example");
+  assert.equal(cleaned, "see <external link>");
+  assert.doesNotMatch(cleaned, /evil\.example/);
+  assert.doesNotMatch(cleaned, /https?:\/\//);
+});
+
+test("sanitizeCheckLink rejects a github URL that embeds another http URL", () => {
+  assert.equal(sanitizeCheckLink("https://github.com/a?next=https://evil.example"), "");
+  assert.equal(
+    sanitizeCheckLink("https://github.com/openclaw/openclaw/pull/1"),
+    "https://github.com/openclaw/openclaw/pull/1",
+  );
+});
+
 test("sanitizeEvidenceText keeps github.com URLs but replaces sibling external URLs", () => {
   const cleaned = sanitizeEvidenceText(
     "PR https://github.com/openclaw/openclaw/pull/2353 references https://vercel.com/openclaw/preview/abc and https://raw.githubusercontent.com/openclaw/openclaw/main/x.md",

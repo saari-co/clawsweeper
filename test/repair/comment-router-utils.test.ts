@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 
 import {
@@ -11,11 +14,20 @@ import {
   isGitHubAppIntegrationAuthError,
   isAllowedMutationActor,
   normalizeGitHubActor,
+  actionJobsCoverRequestedPage,
+  parseResultRecordText,
+  prefixedPullsFromPages,
+  readAttemptLedger,
+  readLedger,
+  searchResultCoversAll,
   selectCommentsForRouting,
+  selectLatestCheckRuns,
   shouldSuppressProcessedCommentVersion,
   sortCommentsForRouting,
   supersededReReviewCommentVersions,
   summarizeChecks,
+  workflowRunHistoryCoversClaim,
+  writeJsonFileAtomic,
 } from "../../dist/repair/comment-router-utils.js";
 
 test("synthetic dispatch claims retain a stable idempotency lookup across router runs", () => {
@@ -871,4 +883,299 @@ test("mutation actor guard recognizes GitHub App integration auth shape", () => 
   );
   assert.equal(isGitHubAppIntegrationAuthError("gh: Resource not accessible (HTTP 403)"), false);
   assert.equal(isGitHubAppIntegrationAuthError("Resource not accessible by integration"), false);
+});
+
+test("updating an older ledger entry keeps it when the ledger is past the retention cap", () => {
+  const commands = Array.from({ length: 1001 }, (_, index) => ({
+    comment_version_key: `version-${index}`,
+    comment_id: String(index),
+    comment_updated_at: "2026-01-01T00:00:00Z",
+    status: "executed",
+    intent: "re_review",
+    idempotency_key: `key-${index}`,
+    repo: "openclaw/openclaw",
+    issue_number: index + 1,
+  }));
+  const ledger = { updated_at: null, commands };
+  appendLedger(ledger, [
+    { ...commands[0], status: "claimed", processed_at: "2026-04-02T00:00:00Z" },
+  ]);
+  const kept = ledger.commands.find((entry) => entry.comment_version_key === "version-0");
+  assert.equal(kept?.status, "claimed");
+});
+
+test("corrupt ledger is not reread as an empty command history", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-ledger-"));
+  const file = path.join(root, "ledger.json");
+  fs.writeFileSync(
+    file,
+    '{"updated_at":"2026-01-01T00:00:00.000Z","commands":[{"comment_version_key":"1:t","status":"executed"}',
+  );
+  assert.throws(() => readLedger(file), /corrupt ledger/);
+
+  fs.writeFileSync(file, '{"updated_at":null,"commands":{"nope":true}}');
+  assert.throws(() => readLedger(file), /corrupt ledger/);
+
+  const missing = path.join(root, "missing.json");
+  assert.deepEqual(readLedger(missing), { updated_at: null, commands: [] });
+
+  fs.writeFileSync(file, '{"updated_at":"2026-01-01T00:00:00.000Z","commands":[]}');
+  assert.deepEqual(readLedger(file), {
+    updated_at: "2026-01-01T00:00:00.000Z",
+    commands: [],
+  });
+});
+
+test("truncated workflow history does not rediscover a claim as ready to dispatch", () => {
+  assert.deepEqual(
+    dispatchClaimDecision({
+      claim: { processed_at: "2026-04-01T00:00:00Z" },
+      runs: [],
+      expectedTitle: "repair cluster jobs/openclaw/inbox/example.md",
+      nowMs: Date.parse("2026-04-02T00:00:00Z"),
+      historyTruncated: true,
+    }),
+    { action: "wait", run: null },
+  );
+});
+
+test("an incomplete job page does not rediscover a successful run as failed", () => {
+  const expectedTitle = "repair cluster jobs/openclaw/inbox/example.md";
+  const claim = { processed_at: "2026-04-01T00:00:00Z" };
+  assert.deepEqual(
+    dispatchClaimDecision({
+      claim,
+      runs: [
+        {
+          id: 991,
+          display_title: expectedTitle,
+          created_at: "2026-04-01T00:00:02Z",
+          status: "completed",
+          conclusion: "success",
+          dispatch_execution_verified: false,
+          dispatch_execution_incomplete: true,
+        },
+      ],
+      expectedTitle,
+      nowMs: Date.parse("2026-04-02T00:00:00Z"),
+    }),
+    { action: "wait", run: null },
+  );
+});
+
+test("finalizer and self-heal persistence fail closed on truncated or corrupt state", () => {
+  const finalize = fs.readFileSync("src/repair/finalize-open-prs.ts", "utf8");
+  const conflict = fs.readFileSync("src/repair/conflict-self-heal.ts", "utf8");
+  assert.match(finalize, /selectLatestCheckRuns\(checks\)/);
+  assert.match(finalize, /parseResultRecordText\(/);
+  assert.match(finalize, /prefixedPullsFromPages\(/);
+  assert.match(finalize, /writeJsonFileAtomic\(/);
+  assert.match(conflict, /readAttemptLedger\(/);
+  assert.match(conflict, /writeJsonFileAtomic\(/);
+  assert.match(conflict, /searchResultCoversAll\(/);
+});
+
+test("attempt ledgers and published result records fail closed when unreadable", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-attempt-ledger-"));
+  const missing = path.join(root, "missing.json");
+  assert.deepEqual(readAttemptLedger(missing), { updated_at: null, attempts: [] });
+
+  const file = path.join(root, "attempts.json");
+  fs.writeFileSync(file, "{");
+  assert.throws(() => readAttemptLedger(file), /corrupt ledger/);
+  fs.writeFileSync(file, '{"attempts":{}}');
+  assert.throws(() => readAttemptLedger(file), /corrupt ledger/);
+  fs.writeFileSync(
+    file,
+    '{"updated_at":"2026-01-01T00:00:00.000Z","attempts":[{"status":"dispatched"}]}',
+  );
+  assert.equal(readAttemptLedger(file).attempts.length, 1);
+
+  assert.throws(() => parseResultRecordText("{", "runs/a.json"), /unreadable result record/);
+  assert.deepEqual(parseResultRecordText('{"security_route":true}', "runs/a.json"), [
+    { security_route: true },
+  ]);
+  assert.deepEqual(parseResultRecordText("[]", "runs/empty.json"), []);
+});
+
+test("latest check runs collapse a stale failure behind a newer success", () => {
+  const latest = selectLatestCheckRuns([
+    {
+      name: "ci",
+      conclusion: "FAILURE",
+      status: "COMPLETED",
+      completedAt: "2026-01-01T00:00:00Z",
+    },
+    {
+      name: "ci",
+      conclusion: "SUCCESS",
+      status: "COMPLETED",
+      completedAt: "2026-01-02T00:00:00Z",
+    },
+  ]);
+  assert.equal(latest.length, 1);
+  assert.equal(String(latest[0]?.conclusion), "SUCCESS");
+});
+
+test("a full non-matching pull page stays truncated", () => {
+  const page = Array.from({ length: 100 }, (_, index) => ({
+    number: index + 1,
+    headRefName: `feature/${index}`,
+  }));
+  const selected = prefixedPullsFromPages({
+    pages: [page],
+    prefix: "clawsweeper/",
+    pageSize: 100,
+  });
+  assert.equal(selected.truncated, true);
+  assert.deepEqual(selected.pulls, []);
+
+  const complete = prefixedPullsFromPages({
+    pages: [
+      [
+        { number: 7, headRefName: "clawsweeper/job" },
+        { number: 8, headRefName: "feature/x" },
+      ],
+    ],
+    prefix: "clawsweeper/",
+    pageSize: 100,
+  });
+  assert.equal(complete.truncated, false);
+  assert.equal(complete.pulls.length, 1);
+  assert.equal(complete.pulls[0]?.number, 7);
+});
+
+test("search coverage fails closed until every hit is fetched", () => {
+  assert.equal(
+    searchResultCoversAll({
+      fetched: 100,
+      totalCount: 150,
+      incomplete: false,
+      reachedEnd: false,
+    }),
+    false,
+  );
+  assert.equal(
+    searchResultCoversAll({
+      fetched: 150,
+      totalCount: 150,
+      incomplete: false,
+      reachedEnd: true,
+    }),
+    true,
+  );
+  assert.equal(
+    searchResultCoversAll({
+      fetched: 100,
+      totalCount: 100,
+      incomplete: true,
+      reachedEnd: true,
+    }),
+    false,
+  );
+});
+
+test("workflow history covers a claim only when the scanned window reaches it", () => {
+  assert.equal(
+    workflowRunHistoryCoversClaim({
+      runs: [{ created_at: "2026-04-02T00:00:00Z" }],
+      claimedAt: "2026-04-01T00:00:00Z",
+      reachedEnd: false,
+    }),
+    false,
+  );
+  assert.equal(
+    workflowRunHistoryCoversClaim({
+      runs: [{ created_at: "2026-03-31T00:00:00Z" }],
+      claimedAt: "2026-04-01T00:00:00Z",
+      reachedEnd: false,
+    }),
+    true,
+  );
+  assert.equal(
+    workflowRunHistoryCoversClaim({
+      runs: [],
+      claimedAt: "not-a-timestamp",
+      reachedEnd: false,
+    }),
+    false,
+  );
+  assert.equal(
+    workflowRunHistoryCoversClaim({
+      runs: [],
+      claimedAt: "not-a-timestamp",
+      reachedEnd: true,
+    }),
+    true,
+  );
+});
+
+test("job pages stay incomplete until the reported total is fetched", () => {
+  assert.equal(
+    actionJobsCoverRequestedPage({
+      fetched: 100,
+      pageLength: 100,
+      pageSize: 100,
+      totalCount: 250,
+    }),
+    false,
+  );
+  assert.equal(
+    actionJobsCoverRequestedPage({
+      fetched: 250,
+      pageLength: 50,
+      pageSize: 100,
+      totalCount: 250,
+    }),
+    true,
+  );
+  assert.equal(
+    actionJobsCoverRequestedPage({
+      fetched: 50,
+      pageLength: 50,
+      pageSize: 100,
+      totalCount: 250,
+    }),
+    false,
+  );
+});
+
+test("a verified success still recovers when older workflow history is truncated", () => {
+  const run = {
+    id: 7,
+    display_title: "repair cluster jobs/openclaw/inbox/example.md",
+    created_at: "2026-04-01T00:00:02Z",
+    status: "completed",
+    conclusion: "success",
+  };
+  assert.deepEqual(
+    dispatchClaimDecision({
+      claim: { processed_at: "2026-04-01T00:00:00Z" },
+      runs: [run],
+      expectedTitle: run.display_title,
+      nowMs: Date.parse("2026-04-02T00:00:00Z"),
+      historyTruncated: true,
+    }),
+    { action: "recover", run },
+  );
+});
+
+test("atomic ledger writes leave no temp file after a failed replace", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-atomic-ledger-"));
+  const target = path.join(root, "ledger.json");
+  fs.mkdirSync(target);
+  assert.throws(() => writeJsonFileAtomic(target, { commands: [] }));
+  assert.equal(
+    fs.readdirSync(root).some((name) => name.includes(".tmp")),
+    false,
+  );
+  assert.equal(fs.statSync(target).isDirectory(), true);
+
+  const file = path.join(root, "ok.json");
+  writeJsonFileAtomic(file, { commands: [{ status: "executed" }] });
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).commands[0].status, "executed");
+  assert.equal(
+    fs.readdirSync(root).some((name) => name.includes(".tmp")),
+    false,
+  );
 });
