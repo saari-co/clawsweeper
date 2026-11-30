@@ -5,7 +5,7 @@ import path from "node:path";
 import { parseArgs, repoRoot } from "./lib.js";
 
 const args = parseArgs(process.argv.slice(2));
-const repo = String(args.repo ?? "openclaw");
+const repo = assertJobRootSegment(String(args.repo ?? "openclaw"));
 const inboxDir = path.resolve(String(args.inbox ?? path.join(repoRoot(), "jobs", repo, "inbox")));
 const stuckDir = path.resolve(
   String(args.stuck ?? path.join(repoRoot(), "jobs", repo, "outbox", "stuck")),
@@ -49,6 +49,20 @@ fs.writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
 writeMarkdownReport(report, reportPath.replace(/\.json$/i, ".md"));
 console.log(JSON.stringify(report, null, 2));
 
+function assertJobRootSegment(value: string) {
+  const segment = value.trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/.test(segment)) {
+    throw new Error("refusing stuck-job promotion: repo must be a single path segment");
+  }
+  return segment;
+}
+
+function pathStaysInside(root: string, candidate: string) {
+  const relative = path.relative(path.resolve(root), path.resolve(candidate));
+  const escapes = relative === ".." || relative.startsWith(`..${path.sep}`);
+  return relative !== "" && !escapes && !path.isAbsolute(relative);
+}
+
 function listJobs(dir: string) {
   if (!fs.existsSync(dir)) return [];
   return fs
@@ -79,6 +93,12 @@ function promoteJob(job: LooseRecord) {
     return { ...base, status: "blocked", reason: "destination already exists" };
   }
   if (!apply) return { ...base, status: "planned", reason: "dry run" };
+  if (
+    !pathStaysInside(stuckDir, String(job.source)) ||
+    !pathStaysInside(inboxDir, String(job.destination))
+  ) {
+    return { ...base, status: "blocked", reason: "path escapes job root" };
+  }
 
   fs.mkdirSync(inboxDir, { recursive: true });
   fs.renameSync(job.source, job.destination);

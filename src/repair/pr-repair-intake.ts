@@ -51,6 +51,15 @@ const includeReviewOnly = truthy(
 );
 const minSignals = numberArg("min-signals", 1);
 
+const FAILED_INTAKE_CHECK_STATES = [
+  "FAILURE",
+  "FAILED",
+  "ERROR",
+  "TIMED_OUT",
+  "ACTION_REQUIRED",
+  "STARTUP_FAILURE",
+];
+
 const reviewThreadsQuery = `
 query($owner:String!, $name:String!, $number:Int!) {
   repository(owner:$owner, name:$name) {
@@ -366,10 +375,10 @@ function checkSignal(check: JsonValue): Signal | null {
   const conclusion = String(record.conclusion ?? record.state ?? "").toUpperCase();
   const status = String(record.status ?? "").toUpperCase();
   const name = String(record.name ?? record.context ?? record.workflowName ?? "check");
-  if (["FAILURE", "FAILED", "ERROR", "TIMED_OUT", "ACTION_REQUIRED"].includes(conclusion)) {
+  if (FAILED_INTAKE_CHECK_STATES.includes(conclusion)) {
     return { kind: "check_failed", detail: `${name}: conclusion=${conclusion}` };
   }
-  if (["FAILURE", "FAILED", "ERROR", "TIMED_OUT", "ACTION_REQUIRED"].includes(status)) {
+  if (FAILED_INTAKE_CHECK_STATES.includes(status)) {
     return { kind: "check_failed", detail: `${name}: status=${status}` };
   }
   return null;

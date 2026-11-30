@@ -10,6 +10,7 @@ import {
   findResultPaths,
   inferRunId,
   latestClusterRecords,
+  publishedRunRecordPath,
   readArchivedClusters,
   readExistingRunRecord,
   readRunMetadata,
@@ -71,7 +72,9 @@ function publishResult(resultPath: string) {
   const postFlightReport = readSiblingJson(runDir, "post-flight-report.json") ?? { actions: [] };
   const fixReport = readSiblingJson(runDir, "fix-execution-report.json") ?? { actions: [] };
   const clusterPlan = readSiblingJson(runDir, "cluster-plan.json");
-  const runId = String(args["run-id"] ?? inferRunId(resultPath) ?? "");
+  const requestedRunId = String(args["run-id"] ?? inferRunId(resultPath) ?? "");
+  const runRecordPath = publishedRunRecordPath(root, requestedRunId);
+  const runId = runRecordPath ? requestedRunId.trim() : "";
   const metadata = runId ? metadataByRunId.get(runId) : undefined;
   const previousRecord = runId ? readExistingRunRecord(root, runId) : null;
   const runUrl =
@@ -141,12 +144,8 @@ function publishResult(resultPath: string) {
 
   const runDirOut = path.join(root, "results", "runs");
   fs.mkdirSync(runDirOut, { recursive: true });
-  if (runId) {
-    fs.writeFileSync(
-      path.join(runDirOut, `${runId}.json`),
-      `${JSON.stringify(report, null, 2)}\n`,
-      "utf8",
-    );
+  if (runRecordPath) {
+    fs.writeFileSync(runRecordPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
   }
 
   for (const action of report.apply_actions.filter(
