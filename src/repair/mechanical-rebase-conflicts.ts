@@ -115,12 +115,13 @@ export function resolveChangelogConflictText(text: string): string | null {
   return resolved.endsWith("\n") ? resolved : `${resolved}\n`;
 }
 
-function mergeConflictSides(ours: string, theirs: string, base: string): string {
-  const baseLines = new Set(splitConflictSide(base));
+function mergeConflictSides(ours: string, theirs: string, _base: string): string {
+  // diff3 leaves unchanged changelog lines inside the hunk. Keep every line
+  // either side still contains. Lines deleted on both sides are already absent.
   const seen = new Set<string>();
   const merged: string[] = [];
   for (const line of [...splitConflictSide(ours), ...splitConflictSide(theirs)]) {
-    if (baseLines.has(line) || seen.has(line)) continue;
+    if (seen.has(line)) continue;
     seen.add(line);
     merged.push(line);
   }
