@@ -16,8 +16,18 @@ const RE_REVIEW_PROMPT_PREFIX_PATTERN =
 
 export function extractClawSweeperCommandLine(body: unknown): ClawSweeperCommandLine | null {
   const lines = String(body ?? "").split(/\r?\n/);
+  let openFence: OpenFence | null = null;
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index] ?? "";
+    if (openFence) {
+      if (closingFence(line, openFence)) openFence = null;
+      continue;
+    }
+    const fence = openingFence(line);
+    if (fence) {
+      openFence = fence;
+      continue;
+    }
     if (/^\s*\/auto(?:-|\s+)?merge\s*$/i.test(line)) {
       return commandLine("slash", "automerge", "", false);
     }
@@ -89,4 +99,27 @@ function followingLines(lines: string[], index: number) {
     .slice(index + 1)
     .join("\n")
     .trim();
+}
+
+type OpenFence = {
+  marker: string;
+  length: number;
+};
+
+function openingFence(line: string): OpenFence | null {
+  const match = /^( {0,3})(`{3,}|~{3,})(.*)$/.exec(line);
+  if (!match) return null;
+  const token = match[2] ?? "";
+  const rest = match[3] ?? "";
+  const marker = token[0] ?? "";
+  if (marker === "`" && rest.includes("`")) return null;
+  return { marker, length: token.length };
+}
+
+function closingFence(line: string, open: OpenFence): boolean {
+  const match = /^( {0,3})(`{3,}|~{3,})(.*)$/.exec(line);
+  if (!match) return false;
+  const token = match[2] ?? "";
+  const rest = (match[3] ?? "").trim();
+  return token.startsWith(open.marker) && token.length >= open.length && rest === "";
 }

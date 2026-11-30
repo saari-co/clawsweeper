@@ -78,11 +78,20 @@ export function itemNumbersArg(
   const numbers = new Set<number>();
   const add = (value: string): void => {
     for (const part of value.split(",")) {
-      const parsed = Number(part.trim());
-      if (Number.isInteger(parsed) && parsed > 0) numbers.add(parsed);
+      const parsed = strictItemNumber(part);
+      if (parsed !== null) numbers.add(parsed);
     }
   };
   if (typeof itemNumbers === "string") add(itemNumbers);
   if (typeof itemNumber === "string") add(itemNumber);
   return [...numbers].sort((left, right) => left - right);
+}
+
+function strictItemNumber(part: string): number | null {
+  const text = part.trim();
+  if (!/^[1-9]\d*$/.test(text)) return null;
+  const parsed = Number(text);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) return null;
+  if (String(parsed) !== text) return null;
+  return parsed;
 }
