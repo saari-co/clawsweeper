@@ -12,7 +12,7 @@ const DEFAULT_HEAD_PREFIX = "clawsweeper/";
 const args = parseArgs(process.argv.slice(2));
 const repo = String(args.repo ?? process.env.CLAWSWEEPER_TARGET_REPO ?? DEFAULT_TARGET_REPO);
 const headPrefix = String(args["head-prefix"] ?? DEFAULT_HEAD_PREFIX);
-const execute = Boolean(args.execute);
+const execute = enabledFlag(args.execute);
 const limit = Number(args.limit ?? 200);
 const reportPath = path.resolve(
   String(args.report ?? path.join(repoRoot(), ".artifacts", "replacement-label-cleanup.json")),
@@ -116,6 +116,12 @@ function labelNames(value: unknown): string[] {
       isRecord(label) ? String(label.name ?? "").trim() : String(label ?? "").trim(),
     )
     .filter(Boolean);
+}
+
+function enabledFlag(value: unknown): boolean {
+  if (value === true) return true;
+  if (typeof value !== "string") return false;
+  return value === "1" || value === "true" || value === "yes";
 }
 
 function isLifecycleCleanupLabel(label: string): boolean {

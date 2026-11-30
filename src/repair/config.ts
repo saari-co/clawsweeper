@@ -94,6 +94,7 @@ export function readCommentRouterConfig(args: LooseRecord): CommentRouterConfig 
   assertRepo(repairRepo, "repair-repo");
   assertRepo(reviewRepo, "review-repo");
 
+  const execute = enabledFlag(args.execute);
   return {
     targetRepo,
     targetBranch,
@@ -105,14 +106,13 @@ export function readCommentRouterConfig(args: LooseRecord): CommentRouterConfig 
     executionRunner,
     model,
     headPrefix,
-    execute: Boolean(args.execute),
-    forceReprocess: Boolean(
-      args["force-reprocess"] ||
-      args.force_reprocess ||
+    execute,
+    forceReprocess:
+      enabledFlag(args["force-reprocess"]) ||
+      enabledFlag(args.force_reprocess) ||
       process.env.CLAWSWEEPER_COMMENT_FORCE_REPROCESS === "1",
-    ),
-    writeReport: Boolean(args["write-report"] || args.execute),
-    waitForCapacity: Boolean(args["wait-for-capacity"]),
+    writeReport: enabledFlag(args["write-report"]) || execute,
+    waitForCapacity: enabledFlag(args["wait-for-capacity"]),
     maxLiveWorkers: readMaxLiveWorkers(args),
     automergeMaxLiveWorkers: readMaxLiveWorkers({
       "max-live-workers":
@@ -180,6 +180,12 @@ export function readCommentRouterConfig(args: LooseRecord): CommentRouterConfig 
         DEFAULT_TRUSTED_BOTS.join(","),
     ),
   };
+}
+
+function enabledFlag(value: JsonValue): boolean {
+  if (value === true) return true;
+  if (typeof value !== "string") return false;
+  return value === "1" || value === "true" || value === "yes";
 }
 
 function stringSetting(value: JsonValue, fallback: string): string {
