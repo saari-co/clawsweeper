@@ -106,6 +106,7 @@ async function postOpenClawAgentHookOnce({
   try {
     const response = await fetcher(config.hookUrl, {
       method: "POST",
+      redirect: "error",
       signal: controller.signal,
       headers: {
         authorization: `Bearer ${config.token}`,
@@ -171,8 +172,9 @@ export function positiveInt(value: string | undefined, fallback: number): number
 
 export function boolEnv(value: string | undefined, fallback: boolean): boolean {
   if (value === undefined) return fallback;
-  if (/^(1|true|yes|on)$/i.test(value)) return true;
-  if (/^(0|false|no|off)$/i.test(value)) return false;
+  const text = value.trim();
+  if (/^(1|true|yes|on)$/i.test(text)) return true;
+  if (/^(0|false|no|off)$/i.test(text)) return false;
   return fallback;
 }
 

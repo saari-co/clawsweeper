@@ -14,16 +14,22 @@ export function codexSubprocessEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env, ...clawsweeperGitIdentityEnv() };
   delete env.GH_TOKEN;
   delete env.GITHUB_TOKEN;
+  delete env.COMMIT_SWEEPER_TARGET_GH_TOKEN;
+  delete env.CLAWSWEEPER_APP_ID;
+  delete env.CLAWSWEEPER_APP_PRIVATE_KEY;
   delete env.CLAWSWEEPER_CRABFLEET_AGENT_TOKEN;
   delete env.CLAWSWEEPER_CRABFLEET_SERVICE_TOKEN;
   delete env.CLAWSWEEPER_CRABFLEET_RUNNER_PTY_URL;
   delete env.CLAWSWEEPER_CRABFLEET_WORK_STATE_URL;
   for (const key of Object.keys(env)) {
     if (/^CLAWSWEEPER_.*GH_TOKEN$/.test(key)) delete env[key];
+    if (/^CLAWSWEEPER_.+_(TOKEN|SECRET|PRIVATE_KEY)$/.test(key)) delete env[key];
+    if (/^CLAWSWEEPER_INVENTORY_TOKEN(_|$)/.test(key)) delete env[key];
   }
   if (process.env.GITHUB_ACTIONS === "true") {
     delete env.OPENAI_API_KEY;
     delete env.CODEX_API_KEY;
+    delete env.CODEX_ACCESS_TOKEN;
   }
   delete env.CLAWSWEEPER_INTERNAL_MODEL;
   return withoutColor(env);

@@ -21,7 +21,7 @@ export function repairBranchPushRaceReason(error: JsonValue) {
   const message = String((error as Error)?.message ?? error);
   if (!message) return null;
   if (
-    /stale info|stale ref|fetch first|non-fast-forward|tip of your current branch is behind/i.test(
+    /stale info|stale ref|fetch first|non-fast-forward|tip of your current branch is behind|pushed branch tip is behind|remote contains work that you do not have locally/i.test(
       message,
     ) &&
     /push|failed to push|rejected/i.test(message)

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import type { JsonValue, LooseRecord } from "./json-types.js";
+import { isJsonObject, type JsonValue, type LooseRecord } from "./json-types.js";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -34,6 +34,15 @@ import {
 import { compactText as compactPlainText } from "./text-utils.js";
 
 const PASSING_CHECK_CONCLUSIONS = new Set(["SUCCESS", "SKIPPED", "NEUTRAL"]);
+const FAILED_CHECK_STATES = new Set([
+  "ACTION_REQUIRED",
+  "CANCELLED",
+  "ERROR",
+  "FAILURE",
+  "FAILED",
+  "STARTUP_FAILURE",
+  "TIMED_OUT",
+]);
 const FIX_PR_MERGE_STATES = new Set(["CLEAN", "HAS_HOOKS", "UNSTABLE"]);
 const FIX_PR_ACTIONS = new Set(["open_fix_pr", "repair_contributor_branch"]);
 const FIX_PR_READY_STATUSES = new Set(["opened", "pushed"]);
@@ -638,14 +647,22 @@ function checkTimestamp(check: LooseRecord) {
     const parsed = Date.parse(String(check[field] ?? ""));
     if (Number.isFinite(parsed)) return parsed;
   }
-  if (isPendingStatusCheck(check)) return Number.MAX_SAFE_INTEGER;
+  if (isPendingStatusCheck(check) || isFailingSettledCheck(check)) return Number.MAX_SAFE_INTEGER;
   return 0;
 }
 
 function isPendingStatusCheck(check: LooseRecord) {
   const status = String(check.status ?? check.state ?? "").toUpperCase();
   const conclusion = String(check.conclusion ?? "").toUpperCase();
+  if (FAILED_CHECK_STATES.has(status) || FAILED_CHECK_STATES.has(conclusion)) return false;
   return !conclusion && Boolean(status) && !["COMPLETED", "SUCCESS"].includes(status);
+}
+
+function isFailingSettledCheck(check: LooseRecord) {
+  const status = String(check.status ?? check.state ?? "").toUpperCase();
+  const conclusion = String(check.conclusion ?? "").toUpperCase();
+  if (FAILED_CHECK_STATES.has(conclusion) || FAILED_CHECK_STATES.has(status)) return true;
+  return Boolean(conclusion) && !PASSING_CHECK_CONCLUSIONS.has(conclusion);
 }
 
 function ignoredCheckNames() {
@@ -702,19 +719,36 @@ function validateResolvedReviewThreads(repo: string, number: JsonValue) {
     "-f",
     `query=${query}`,
   ]);
-  const threads = data?.data?.repository?.pullRequest?.reviewThreads;
-  if (threads?.pageInfo?.hasNextPage) return "too many review threads to prove resolved";
-  const unresolved = (threads?.nodes ?? []).filter(
-    (thread: JsonValue) => thread && !thread.isResolved,
-  );
+  const threads = provenReviewThreads(data);
+  if (!threads) return "review thread state could not be proven";
+  if (isJsonObject(threads.pageInfo) && threads.pageInfo.hasNextPage) {
+    return "too many review threads to prove resolved";
+  }
+  const nodes = Array.isArray(threads.nodes) ? threads.nodes : [];
+  const unresolved = nodes.filter((thread: JsonValue) => isJsonObject(thread) && !thread.isResolved);
   if (unresolved.length === 0) return "";
-  const examples = unresolved
-    .slice(0, 3)
-    .map(
-      (thread: JsonValue) =>
-        thread.comments?.nodes?.[0]?.url ?? `${thread.path}:${thread.line ?? "?"}`,
-    );
+  const examples = unresolved.slice(0, 3).map((thread: JsonValue) => reviewThreadExample(thread));
   return `unresolved review threads remain: ${examples.join(", ")}`;
+}
+
+function provenReviewThreads(payload: JsonValue) {
+  if (!isJsonObject(payload)) return null;
+  if (Array.isArray(payload.errors) && payload.errors.length > 0) return null;
+  if (!isJsonObject(payload.data)) return null;
+  if (!isJsonObject(payload.data.repository)) return null;
+  if (!isJsonObject(payload.data.repository.pullRequest)) return null;
+  const threads = payload.data.repository.pullRequest.reviewThreads;
+  if (!isJsonObject(threads) || !Array.isArray(threads.nodes)) return null;
+  return threads;
+}
+
+function reviewThreadExample(thread: JsonValue) {
+  if (!isJsonObject(thread)) return "unknown review thread";
+  const comments = isJsonObject(thread.comments) ? thread.comments : null;
+  const commentNodes = comments && Array.isArray(comments.nodes) ? comments.nodes : [];
+  const first = commentNodes.find((node: JsonValue) => isJsonObject(node));
+  if (isJsonObject(first) && first.url) return String(first.url);
+  return `${thread.path ?? "unknown"}:${thread.line ?? "?"}`;
 }
 
 function fetchPullRequest(repo: string, number: JsonValue) {

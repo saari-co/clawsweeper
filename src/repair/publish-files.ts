@@ -16,9 +16,19 @@ export function readRunRecords(root: string): LooseRecord[] {
     );
 }
 
+export function publishedRunRecordPath(root: string, runId: string): string | null {
+  const id = String(runId ?? "").trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$/.test(id) || id.includes("..")) return null;
+  const runsDir = path.resolve(root, "results", "runs");
+  const filePath = path.resolve(runsDir, `${id}.json`);
+  const relative = path.relative(runsDir, filePath);
+  if (relative.startsWith("..") || path.isAbsolute(relative)) return null;
+  return filePath;
+}
+
 export function readExistingRunRecord(root: string, runId: string): LooseRecord | null {
-  const filePath = path.join(root, "results", "runs", `${runId}.json`);
-  if (!fs.existsSync(filePath)) return null;
+  const filePath = publishedRunRecordPath(root, runId);
+  if (!filePath || !fs.existsSync(filePath)) return null;
   return readJson(filePath);
 }
 
@@ -63,11 +73,13 @@ export function findResultPaths(inputPath: string): string[] {
 }
 
 export function readSiblingJson(runDir: string, filename: string): LooseRecord | null {
+  if (path.basename(filename) !== filename) return null;
   const direct = path.join(runDir, filename);
-  if (fs.existsSync(direct)) return readJson(direct);
+  if (isContainedFile(runDir, direct)) return readJson(direct);
+  if (!fs.existsSync(runDir)) return null;
   for (const entry of fs.readdirSync(runDir, { recursive: true })) {
     const candidate = path.join(runDir, String(entry));
-    if (path.basename(candidate) === filename && fs.statSync(candidate).isFile()) {
+    if (path.basename(candidate) === filename && isContainedFile(runDir, candidate)) {
       return readJson(candidate);
     }
   }
@@ -112,6 +124,23 @@ function resultPathScore(resultPath: string) {
   if (fs.existsSync(path.join(runDir, "apply-report.json"))) score += 2;
   if (!resultPath.includes("clawsweeper-repair-worker-")) score += 1;
   return score;
+}
+
+function isContainedFile(root: string, candidate: string): boolean {
+  if (!fs.existsSync(candidate)) return false;
+  const stat = fs.statSync(candidate);
+  if (!stat.isFile()) return false;
+  let realRoot = root;
+  let realCandidate = candidate;
+  try {
+    realRoot = fs.realpathSync(root);
+    realCandidate = fs.realpathSync(candidate);
+  } catch {
+    return false;
+  }
+  const relative = path.relative(realRoot, realCandidate);
+  const escapes = relative === ".." || relative.startsWith(`..${path.sep}`);
+  return relative !== "" && !escapes && !path.isAbsolute(relative);
 }
 
 function readResultClusterId(resultPath: string) {
