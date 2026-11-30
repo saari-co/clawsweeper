@@ -18,6 +18,7 @@ import { ghJson, ghText } from "./github-cli.js";
 import { sleepMs } from "./timing.js";
 import { REPAIR_CLUSTER_WORKFLOW } from "./constants.js";
 import { AUTOMATION_LIMITS } from "./limits.js";
+import { restoredAutomationGateValue } from "./security-boundary.js";
 
 const DEFAULT_REPO = currentProjectRepo();
 const DEFAULT_WORKFLOW = REPAIR_CLUSTER_WORKFLOW;
@@ -113,7 +114,7 @@ try {
   console.log(JSON.stringify(summary, null, 2));
 } finally {
   for (const gate of gateRestores.reverse()) {
-    setGate(gate.name, gate.previous || "1");
+    setGate(gate.name, restoredAutomationGateValue(gate.previous));
   }
 }
 
