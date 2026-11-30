@@ -50,6 +50,8 @@ export function isAncestor({
   ancestor,
   descendant,
 }: TargetDir & { ancestor: string; descendant: string }): boolean {
+  assertSafeGitRevision(ancestor);
+  assertSafeGitRevision(descendant);
   const child = spawnSync("git", ["merge-base", "--is-ancestor", ancestor, descendant], {
     cwd: targetDir,
     env: process.env,
@@ -63,18 +65,24 @@ export function remoteBranchExists(options: TargetBranch): boolean {
 }
 
 export function remoteBranchSha({ targetDir, branch }: TargetBranch): string {
-  const child = spawnSync("git", ["ls-remote", "--heads", "origin", branch], {
+  assertSafeGitBranch(branch);
+  const wanted = `refs/heads/${branch}`;
+  const child = spawnSync("git", ["ls-remote", "--heads", "origin", wanted], {
     cwd: targetDir,
     env: process.env,
     encoding: "utf8",
     timeout: gitNetworkTimeoutMs,
   });
   if (child.status !== 0) return "";
-  const sha = child.stdout.trim().split(/\s+/)[0] ?? "";
-  return /^[0-9a-f]{40}$/.test(sha) ? sha : "";
+  for (const line of child.stdout.split("\n")) {
+    const match = /^([0-9a-f]{40})\s+(\S+)$/.exec(line.trim());
+    if (match?.[2] === wanted) return match[1] ?? "";
+  }
+  return "";
 }
 
 export function branchHasBaseDiff({ targetDir, baseBranch }: TargetBaseBranch): boolean {
+  assertSafeGitBranch(baseBranch);
   const range = `origin/${baseBranch}...HEAD`;
   const first = spawnSync("git", ["diff", "--name-only", range], {
     cwd: targetDir,
@@ -93,11 +101,11 @@ export function branchHasBaseDiff({ targetDir, baseBranch }: TargetBaseBranch): 
   });
   if (retry.status === 0) return Boolean(retry.stdout.trim());
   const retryDetail = `${retry.stderr ?? ""}\n${retry.stdout ?? ""}`;
-  if (/no merge base/i.test(retryDetail)) return true;
-  throw new Error(retryDetail.trim());
+  throw new Error(retryDetail.trim() || `no merge base between origin/${baseBranch} and HEAD`);
 }
 
 export function ensureMergeBaseAvailable({ targetDir, baseBranch }: TargetBaseBranch): string {
+  assertSafeGitBranch(baseBranch);
   gitFetch(targetDir, ["origin", `${baseBranch}:refs/remotes/origin/${baseBranch}`]);
   const baseRef = `origin/${baseBranch}`;
   const first = spawnSync("git", ["merge-base", baseRef, "HEAD"], {
@@ -205,8 +213,9 @@ export function completeRebaseIfResolved({ targetDir }: TargetDir): CompleteReba
 }
 
 function assertNoConflictMarkers({ targetDir, paths }: TargetDir & { paths: string[] }): void {
+  const root = path.resolve(targetDir);
   const unresolved = paths.filter((filePath) => {
-    const absolute = path.join(targetDir, filePath);
+    const absolute = containedRepoPath(root, filePath);
     if (!fs.existsSync(absolute) || !fs.statSync(absolute).isFile()) return false;
     const text = fs.readFileSync(absolute, "utf8");
     return /^<{7} |^={7}$|^>{7} /m.test(text);
@@ -226,19 +235,26 @@ export function hasRebaseInProgress(targetDir: string): boolean {
 }
 
 export function unmergedPaths(targetDir: string): string[] {
-  const child = spawnSync("git", ["diff", "--name-only", "--diff-filter=U"], {
+  const child = spawnSync("git", ["diff", "-z", "--name-only", "--diff-filter=U"], {
     cwd: targetDir,
     env: process.env,
     encoding: "utf8",
   });
-  if (child.status !== 0) return [];
-  return child.stdout
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
+  if (child.status !== 0) {
+    const summary =
+      `${child.stderr ?? ""}\n${child.stdout ?? ""}`
+        .split("\n")
+        .map((line) => line.trim())
+        .find(Boolean) ?? "";
+    throw new Error(
+      summary ? `failed to list unmerged paths: ${summary}` : "failed to list unmerged paths",
+    );
+  }
+  return child.stdout.split("\0").filter(Boolean);
 }
 
 function fetchDeeperHistory({ targetDir, baseBranch }: TargetBaseBranch): void {
+  assertSafeGitBranch(baseBranch);
   const shallow = spawnSync("git", ["rev-parse", "--is-shallow-repository"], {
     cwd: targetDir,
     env: process.env,
@@ -257,18 +273,73 @@ function gitFetch(targetDir: string, args: string[]): void {
 }
 
 export function gitChangedFiles(targetDir: string, baseBranch: string): string[] {
+  assertSafeGitBranch(baseBranch);
   const baseRef = `origin/${baseBranch}`;
-  const committed = run("git", ["diff", "--name-only", `${baseRef}...HEAD`], { cwd: targetDir })
-    .split("\n")
-    .map((line) => line.trim())
+  const committed = run("git", ["diff", "-z", "--name-only", `${baseRef}...HEAD`], {
+    cwd: targetDir,
+  })
+    .split("\0")
     .filter(Boolean);
-  const uncommitted = run("git", ["status", "--porcelain"], { cwd: targetDir })
-    .split("\n")
-    .map((line) => line.trim())
-    .map((line) => line.replace(/^.. /, ""))
-    .map((line) => line.split(" -> ").pop())
-    .filter(Boolean);
+  const uncommitted = parsePorcelainZ(
+    run("git", ["status", "--porcelain=v1", "-z", "--untracked-files=all"], { cwd: targetDir }),
+  );
   return uniqueStrings([...committed, ...uncommitted]);
+}
+
+const SAFE_GIT_BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
+
+function assertSafeGitBranch(branch: string): string {
+  if (
+    !SAFE_GIT_BRANCH.test(branch) ||
+    branch.includes("..") ||
+    branch.includes("//") ||
+    branch.endsWith("/") ||
+    branch.endsWith(".lock") ||
+    branch.includes("@{")
+  ) {
+    throw new Error(`unsafe git base branch: ${branch}`);
+  }
+  return branch;
+}
+
+function assertSafeGitRevision(revision: string): string {
+  if (
+    !revision ||
+    revision.startsWith("-") ||
+    revision.includes("\0") ||
+    /[\s:]/.test(revision)
+  ) {
+    throw new Error(`unsafe git revision: ${revision}`);
+  }
+  return revision;
+}
+
+function containedRepoPath(root: string, filePath: string): string {
+  if (!filePath || filePath.includes("\0") || path.isAbsolute(filePath)) {
+    throw new Error(`unsafe git path: ${filePath}`);
+  }
+  const absolute = path.resolve(root, filePath);
+  const rel = path.relative(root, absolute);
+  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw new Error(`unsafe git path: ${filePath}`);
+  }
+  return absolute;
+}
+
+function parsePorcelainZ(text: string): string[] {
+  const records = text.split("\0");
+  if (records.at(-1) === "") records.pop();
+  const files: string[] = [];
+  for (let index = 0; index < records.length; index += 1) {
+    const record = records[index] ?? "";
+    if (record.length < 4) continue;
+    const status = record.slice(0, 2);
+    const filePath = record.slice(3);
+    // Rename and copy records are "XY NEW\0OLD\0"; the next record is the old name.
+    if (status.includes("R") || status.includes("C")) index += 1;
+    if (filePath) files.push(filePath);
+  }
+  return files;
 }
 
 export function gitLsFiles(targetDir: string): string[] {

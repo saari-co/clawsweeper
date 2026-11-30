@@ -122,7 +122,7 @@ function safeGitDisplayAction(action: string | undefined): string {
 }
 
 export function stagePaths(paths: readonly string[]): void {
-  const uniquePaths = uniqueNonEmpty(paths);
+  const uniquePaths = validatedPublishPaths(paths);
   if (uniquePaths.length === 0) throw new Error("No paths were provided for publishing");
   for (const path of uniquePaths) {
     if (hasWorktreePath(path) || spawnGit(["status", "--porcelain", "--", path]).stdout.trim()) {
@@ -134,7 +134,7 @@ export function stagePaths(paths: readonly string[]): void {
 }
 
 export function restoreWorktree(paths: readonly string[]): void {
-  const uniquePaths = uniqueNonEmpty(paths);
+  const uniquePaths = validatedPublishPaths(paths);
   if (uniquePaths.length === 0) return;
   for (const path of uniquePaths) {
     if (hasWorktreePath(path)) runGit(["restore", "--worktree", "--", path]);
@@ -151,8 +151,8 @@ export function hasWorktreePath(path: string): boolean {
 }
 
 export function publishMainCommit(options: GitPublishOptions): PublishResult {
-  const remote = options.remote ?? "origin";
-  const branch = options.branch ?? publishDefaultBranch();
+  const remote = assertSafePublishRemote(options.remote ?? "origin");
+  const branch = assertSafePublishBranch(options.branch ?? publishDefaultBranch());
   const maxAttempts = positiveInt(options.maxAttempts, 8);
   const pushAttempts = positiveInt(options.pushAttempts, 3);
   const rebaseStrategy = options.rebaseStrategy ?? "normal";
@@ -203,11 +203,11 @@ function publishDefaultBranch(): string {
 
 export function syncPublishPaths(paths: readonly string[]): void {
   const stateRoot = publishRoot();
-  if (stateRoot) syncStatePublishPaths(paths, stateRoot);
+  if (stateRoot) syncStatePublishPaths(validatedPublishPaths(paths), stateRoot);
 }
 
 function syncStatePublishPaths(paths: readonly string[], stateRoot: string): void {
-  for (const path of uniqueNonEmpty(paths)) {
+  for (const path of paths) {
     const source = resolve(path);
     const destination = resolve(stateRoot, path);
     if (!isPathInsideOrEqual(stateRoot, destination)) {
@@ -348,26 +348,27 @@ export function pushCommit(options: {
   pushAttempts?: number;
   rebaseStrategy?: RebaseStrategy;
 }): boolean {
-  const remote = options.remote ?? "origin";
-  const branch = options.branch ?? publishDefaultBranch();
+  const remote = assertSafePublishRemote(options.remote ?? "origin");
+  const branch = assertSafePublishBranch(options.branch ?? publishDefaultBranch());
   const pushAttempts = positiveInt(options.pushAttempts, 3);
   const rebaseStrategy = options.rebaseStrategy ?? "normal";
+  const upstream = `${remote}/${branch}`;
 
   for (let pushAttempt = 1; pushAttempt <= pushAttempts; pushAttempt += 1) {
-    if (spawnGit(["push", remote, `HEAD:${branch}`]).status === 0) return true;
+    if (spawnGit(["push", "--", remote, `HEAD:${branch}`]).status === 0) return true;
     console.log(`Push attempt ${pushAttempt} lost the ${branch} race; rebasing`);
-    runGit(["fetch", remote, branch], { allowFailure: true });
+    runGit(["fetch", "--", remote, branch], { allowFailure: true });
     const rebaseArgs =
       rebaseStrategy === "theirs" || rebaseStrategy === "apply-records"
-        ? ["rebase", "-X", "theirs", `${remote}/${branch}`]
-        : ["rebase", `${remote}/${branch}`];
+        ? ["rebase", "-X", "theirs", "--", upstream]
+        : ["rebase", "--", upstream];
     if (spawnGit(rebaseArgs).status !== 0) {
       if (rebaseStrategy === "apply-records" && resolveApplyRecordConflicts()) continue;
       runGit(["rebase", "--abort"], { allowFailure: true });
       return false;
     }
   }
-  return spawnGit(["push", remote, `HEAD:${branch}`]).status === 0;
+  return spawnGit(["push", "--", remote, `HEAD:${branch}`]).status === 0;
 }
 
 function rebuildPublishCommit(options: {
@@ -377,11 +378,14 @@ function rebuildPublishCommit(options: {
   paths: readonly string[];
   sourceCommit: string;
 }): PublishResult {
-  console.log(`Rebuilding publish commit on ${options.remote}/${options.branch}`);
-  runGit(["fetch", options.remote, options.branch]);
-  runGit(["reset", "--hard", `${options.remote}/${options.branch}`]);
+  const remote = assertSafePublishRemote(options.remote);
+  const branch = assertSafePublishBranch(options.branch);
+  const paths = validatedPublishPaths(options.paths);
+  console.log(`Rebuilding publish commit on ${remote}/${branch}`);
+  runGit(["fetch", "--", remote, branch]);
+  runGit(["reset", "--hard", `${remote}/${branch}`]);
 
-  for (const path of uniqueNonEmpty(options.paths)) {
+  for (const path of paths) {
     const preserved = preserveStateOnlyCommitFiles({ path, sourceCommit: options.sourceCommit });
     try {
       runGit(["rm", "-r", "--ignore-unmatch", "--", path], { allowFailure: true });
@@ -394,7 +398,7 @@ function rebuildPublishCommit(options: {
     }
   }
 
-  stagePaths(options.paths);
+  stagePaths(paths);
   if (!hasStagedChanges()) {
     console.log("No publish changes after syncing remote");
     return "unchanged";
@@ -413,8 +417,10 @@ function commitHasPath(commit: string, path: string): boolean {
 }
 
 export function hardResetToRemoteMain(remote = "origin", branch = publishDefaultBranch()): void {
-  runGit(["fetch", remote, branch]);
-  runGit(["reset", "--hard", `${remote}/${branch}`]);
+  const safeRemote = assertSafePublishRemote(remote);
+  const safeBranch = assertSafePublishBranch(branch);
+  runGit(["fetch", "--", safeRemote, safeBranch]);
+  runGit(["reset", "--hard", `${safeRemote}/${safeBranch}`]);
 }
 
 export function uniqueNonEmpty(values: readonly string[]): string[] {
@@ -422,17 +428,56 @@ export function uniqueNonEmpty(values: readonly string[]): string[] {
 }
 
 export function commitMessageForPublishedPaths(message: string, paths: readonly string[]): string {
-  if (SKIP_CI_DIRECTIVE_PATTERN.test(message) || !onlyGeneratedPublishPaths(paths)) {
+  const uniquePaths = validatedPublishPaths(paths);
+  if (SKIP_CI_DIRECTIVE_PATTERN.test(message) || !onlyGeneratedPublishPaths(uniquePaths)) {
     return message;
   }
   return `${message.trimEnd()}\n\n[skip ci]`;
 }
 
+function validatedPublishPaths(paths: readonly string[]): string[] {
+  return uniqueNonEmpty(paths).map((entry) => assertSafePublishPath(entry));
+}
+
+function assertSafePublishPath(input: string): string {
+  const normalized = input.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!normalized || normalized.includes("\0")) throw new Error(`unsafe publish path: ${input}`);
+  if (normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized)) {
+    throw new Error(`unsafe publish path: ${input}`);
+  }
+  const parts = normalized.split("/");
+  if (parts.some((part) => part === "" || part === "." || part === ".." || part === ".git")) {
+    throw new Error(`unsafe publish path: ${input}`);
+  }
+  return parts.join("/");
+}
+
+const SAFE_PUBLISH_REMOTE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const SAFE_PUBLISH_BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
+
+function assertSafePublishRemote(remote: string): string {
+  if (!SAFE_PUBLISH_REMOTE.test(remote)) throw new Error(`unsafe publish remote: ${remote}`);
+  return remote;
+}
+
+function assertSafePublishBranch(branch: string): string {
+  if (
+    !SAFE_PUBLISH_BRANCH.test(branch) ||
+    branch.includes("..") ||
+    branch.includes("//") ||
+    branch.endsWith("/") ||
+    branch.endsWith(".lock") ||
+    branch.includes("@{")
+  ) {
+    throw new Error(`unsafe publish branch: ${branch}`);
+  }
+  return branch;
+}
+
 function onlyGeneratedPublishPaths(paths: readonly string[]): boolean {
-  const uniquePaths = uniqueNonEmpty(paths);
   return (
-    uniquePaths.length > 0 &&
-    uniquePaths.every((path) =>
+    paths.length > 0 &&
+    paths.every((path) =>
       GENERATED_PUBLISH_PATHS.some(
         (generatedPath) => path === generatedPath || path.startsWith(`${generatedPath}/`),
       ),
