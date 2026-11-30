@@ -7,7 +7,7 @@ export function isDeterministicRebaseOnly(fixArtifact: LooseRecord | null | unde
 export function canTreatRebaseAsCompleteRepair({
   fixArtifact,
   rebaseResult,
-  hasUnmergedPaths = false,
+  hasUnmergedPaths,
 }: {
   fixArtifact: LooseRecord | null | undefined;
   rebaseResult: LooseRecord | null | undefined;
@@ -20,5 +20,7 @@ export function canTreatRebaseAsCompleteRepair({
   ) {
     return true;
   }
-  return rebaseResult?.status === "conflicts" && !hasUnmergedPaths;
+  // An omitted flag means the worktree was not checked. Callers that skip
+  // the unmerged-path probe must not treat a conflicted rebase as finished.
+  return rebaseResult?.status === "conflicts" && hasUnmergedPaths === false;
 }

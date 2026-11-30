@@ -18,8 +18,11 @@ export function sourceBranchWriteBlockReason(repo: string, pullRequest: JsonValu
 }
 
 function parseBooleanEnv(value: JsonValue, fallback: boolean) {
-  if (value == null || value === "") return fallback;
-  if (/^(1|true|yes|on)$/i.test(String(value))) return true;
-  if (/^(0|false|no|off)$/i.test(String(value))) return false;
-  return fallback;
+  if (value == null) return fallback;
+  const text = String(value).trim();
+  if (text === "") return fallback;
+  if (/^(1|true|yes|on)$/i.test(text)) return true;
+  if (/^(0|false|no|off)$/i.test(text)) return false;
+  // Unrecognized text used to fall open to the default, which closes superseded PRs.
+  return false;
 }
