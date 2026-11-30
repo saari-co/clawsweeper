@@ -2,31 +2,37 @@ import fs from "node:fs";
 import path from "node:path";
 
 import type { JsonValue, LooseRecord } from "./json-types.js";
-import { markdownLink, quote } from "./publish-markdown.js";
+import { markdownLink, quote, tableCell } from "./publish-markdown.js";
+
+function singleLine(value: JsonValue): string {
+  return String(value ?? "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
 
 export function renderClusterReport(report: LooseRecord) {
   const actions = report.actions
     .slice(0, 80)
     .map(
       (action: JsonValue) =>
-        `| ${action.target || ""} | ${action.action || ""} | ${action.status || ""} | ${action.classification || ""} | ${action.reason || ""} |`,
+        `| ${tableCell(action.target || "")} | ${tableCell(action.action || "")} | ${tableCell(action.status || "")} | ${tableCell(action.classification || "")} | ${tableCell(action.reason || "")} |`,
     )
     .join("\n");
   const applyActions = report.apply_actions
     .map(
       (action: JsonValue) =>
-        `| ${action.target || ""} | ${action.action || ""} | ${action.status || ""} | ${action.classification || ""} | ${action.reason || ""} |`,
+        `| ${tableCell(action.target || "")} | ${tableCell(action.action || "")} | ${tableCell(action.status || "")} | ${tableCell(action.classification || "")} | ${tableCell(action.reason || "")} |`,
     )
     .join("\n");
   const fixActions = (report.fix_actions ?? [])
     .map(
       (action: JsonValue) =>
-        `| ${action.action || ""} | ${action.status || ""} | ${action.target || action.pr || ""} | ${action.branch || ""} | ${action.reason || ""} |`,
+        `| ${tableCell(action.action || "")} | ${tableCell(action.status || "")} | ${tableCell(action.target || action.pr || "")} | ${tableCell(action.branch || "")} | ${tableCell(action.reason || "")} |`,
     )
     .join("\n");
   const needsHuman =
     report.needs_human.length > 0
-      ? report.needs_human.map((item: JsonValue) => `- ${item}`).join("\n")
+      ? report.needs_human.map((item: JsonValue) => `- ${tableCell(item)}`).join("\n")
       : "- none";
   return `---
 repo: ${quote(report.repo)}
@@ -51,17 +57,17 @@ apply_skipped: ${report.apply_counts.skipped ?? 0}
 needs_human_count: ${report.needs_human.length}
 ---
 
-# ${report.cluster_id}
+# ${singleLine(report.cluster_id)}
 
-Repo: ${report.repo}
+Repo: ${singleLine(report.repo)}
 
-Run: ${report.run_url ? markdownLink(report.run_url, report.run_url) : "unknown"}
+Run: ${report.run_url ? markdownLink(singleLine(report.run_url), singleLine(report.run_url)) : "unknown"}
 
-Workflow conclusion: ${report.workflow_conclusion || "unknown"}
+Workflow conclusion: ${singleLine(report.workflow_conclusion) || "unknown"}
 
-Worker result: ${report.result_status || "unknown"}
+Worker result: ${singleLine(report.result_status) || "unknown"}
 
-Canonical: ${report.canonical || report.canonical_issue || report.canonical_pr || "unknown"}
+Canonical: ${singleLine(report.canonical) || singleLine(report.canonical_issue) || singleLine(report.canonical_pr) || "unknown"}
 
 ## Summary
 
@@ -129,11 +135,11 @@ classification: ${quote(action.classification)}
 closed_at: ${quote(report.published_at)}
 ---
 
-# ${action.target} closed by ${report.cluster_id}
+# ${singleLine(action.target)} closed by ${singleLine(report.cluster_id)}
 
-Run: ${report.run_url ? markdownLink(report.run_url, report.run_url) : "unknown"}
+Run: ${report.run_url ? markdownLink(singleLine(report.run_url), singleLine(report.run_url)) : "unknown"}
 
-Reason: ${action.reason || "closed by ClawSweeper Repair applicator"}
+Reason: ${singleLine(action.reason) || "closed by ClawSweeper Repair applicator"}
 `;
   fs.writeFileSync(path.join(closedDir, `${targetNumber}.md`), body, "utf8");
 }

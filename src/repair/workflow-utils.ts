@@ -1205,7 +1205,8 @@ function selectedProposedItemCandidates(
     })
     .sort((left, right) => left.number - right.number);
   const batchSize = options.batchSize ?? null;
-  if (!batchSize || batchSize <= 0) return candidates;
+  if (batchSize == null || batchSize === 0) return candidates;
+  if (!Number.isFinite(batchSize) || batchSize < 0) return [];
   const cursor = options.cursorPath ? readApplyCursor(options.cursorPath) : null;
   const rotate = (
     stage: ProposedItemCandidate["stage"],
@@ -1506,11 +1507,12 @@ function closePromotionSignalTexts(markdown: string): string[] {
 export function commentSyncBatchOutput(options: CommentSyncBatchOptions): Record<string, string> {
   const candidates = commentSyncCandidates(options.targetRepo, options.applyKind);
   const cursor = readCommentSyncCursor(options.cursorPath);
-  const afterCursor = candidates.filter((number) => number > cursor).slice(0, options.batchSize);
+  const limit = positiveBatchLimit(options.batchSize);
+  const afterCursor = candidates.filter((number) => number > cursor).slice(0, limit);
   const selected =
     afterCursor.length > 0
       ? afterCursor
-      : candidates.filter((number) => number > 0).slice(0, options.batchSize);
+      : candidates.filter((number) => number > 0).slice(0, limit);
   const nextCursor = selected.length > 0 ? selected[selected.length - 1] : cursor;
   return {
     item_numbers: selected.join(","),
@@ -2009,9 +2011,15 @@ function allowedForTarget(
 }
 
 function olderThan(iso: string, milliseconds: number): boolean {
-  if (milliseconds <= 0) return true;
+  if (milliseconds === 0) return true;
+  if (!Number.isFinite(milliseconds) || milliseconds < 0) return false;
   const parsed = Date.parse(iso);
   return Number.isFinite(parsed) && Date.now() - parsed > milliseconds;
+}
+
+function positiveBatchLimit(batchSize: number): number {
+  if (!Number.isFinite(batchSize) || batchSize <= 0) return 0;
+  return Math.floor(batchSize);
 }
 
 function isCliEntrypoint(): boolean {

@@ -116,12 +116,14 @@ export function isReviewableCommitPath(path: string): boolean {
   if (REVIEWABLE_BASENAMES.has(name) || REVIEWABLE_BASENAMES.has(lowerName)) return true;
   if (lowerPath.startsWith(".github/workflows/")) return true;
   if (lowerPath.startsWith("scripts/") || lowerPath.startsWith("bin/")) return true;
-  if (/^changelog(?:\.[^.]+)?$/i.test(name)) return false;
-  if (/^(readme|license|notice|authors|contributors)(?:\.[^.]+)?$/i.test(name)) return false;
-  if (/(^|\/)(docs?|documentation|changesets?|\.changeset)\//i.test(normalized)) return false;
   const extensionMatch = lowerName.match(/(\.[a-z0-9]+)$/);
+  const extension = extensionMatch?.[1] ?? "";
+  const docBasename =
+    /^changelog(?:\.[^.]+)?$/i.test(name) ||
+    /^(readme|license|notice|authors|contributors)(?:\.[^.]+)?$/i.test(name);
+  if (docBasename && !REVIEWABLE_EXTENSIONS.has(extension)) return false;
+  if (/(^|\/)(docs?|documentation|changesets?|\.changeset)\//i.test(normalized)) return false;
   if (!extensionMatch) return false;
-  const extension = extensionMatch[1] ?? "";
   if (
     [
       ".adoc",
