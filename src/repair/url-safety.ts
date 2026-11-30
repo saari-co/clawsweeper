@@ -21,9 +21,13 @@ export function isGithubUrl(value: unknown): boolean {
 // Used for single-URL fields such as a check `details_url`. Returns the URL
 // when it points at github.com; otherwise returns "" so callers can decide to
 // fall back to a hostname-free description.
+function embedsAnotherHttpUrl(value: string): boolean {
+  return (value.match(/https?:\/\//gi) ?? []).length > 1;
+}
+
 export function sanitizeCheckLink(value: unknown): string {
   const text = typeof value === "string" ? value.trim() : "";
-  if (!text) return "";
+  if (!text || embedsAnotherHttpUrl(text)) return "";
   try {
     const url = new URL(text);
     return ALLOWED_HOSTS.has(url.hostname) ? text : "";
@@ -39,6 +43,7 @@ export function sanitizeEvidenceText(value: unknown): string {
   const text = typeof value === "string" ? value : String(value ?? "");
   if (!text) return "";
   return text.replace(URL_PATTERN, (match: string) => {
+    if (embedsAnotherHttpUrl(match)) return PLACEHOLDER;
     try {
       return ALLOWED_HOSTS.has(new URL(match).hostname) ? match : PLACEHOLDER;
     } catch {

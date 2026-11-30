@@ -18,6 +18,13 @@ import { sleepMs } from "./timing.js";
 import { DEFAULT_TARGET_REPO, REPAIR_CLUSTER_WORKFLOW, REVIEW_BOTS } from "./constants.js";
 import { numberEnv } from "./env-utils.js";
 import { compactText, escapeRegExp } from "./text-utils.js";
+import {
+  parseResultRecordText,
+  prefixedPullsFromPages,
+  readAttemptLedger,
+  selectLatestCheckRuns,
+  writeJsonFileAtomic,
+} from "./comment-router-utils.js";
 
 const DEFAULT_HEAD_PREFIX = "clawsweeper/";
 const PASSING_CHECK_CONCLUSIONS = new Set(["SUCCESS", "SKIPPED", "NEUTRAL"]);
@@ -95,25 +102,37 @@ if (writeReport) writeReports(report);
 console.log(JSON.stringify(report, null, 2));
 
 function listOpenPullRequests(targetRepo: JsonValue, prefix: JsonValue) {
-  const fields = ["number", "title", "url", "headRefName", "updatedAt"].join(",");
-  const pullsByNumber = new Map();
-  for (const pull of ghJson([
-    "pr",
-    "list",
-    "--repo",
-    targetRepo,
-    "--state",
-    "open",
-    "--limit",
-    "200",
-    "--json",
-    fields,
-  ])) {
-    pullsByNumber.set(pull.number, pull);
+  const pageSize = 100;
+  const maxPages = 30;
+  const pages: LooseRecord[][] = [];
+  for (let page = 1; page <= maxPages; page += 1) {
+    const response = ghJson<LooseRecord[]>([
+      "api",
+      "--method",
+      "GET",
+      `repos/${targetRepo}/pulls?state=open&per_page=${pageSize}&page=${page}&sort=updated&direction=desc`,
+    ]);
+    const pulls = (Array.isArray(response) ? response : []).map((pull: LooseRecord) => ({
+      number: pull.number,
+      title: pull.title,
+      url: pull.html_url ?? pull.url,
+      headRefName: pull.head?.ref ?? pull.headRefName,
+      updatedAt: pull.updated_at ?? pull.updatedAt,
+    }));
+    pages.push(pulls);
+    if (pulls.length < pageSize) break;
   }
-  return [...pullsByNumber.values()].filter((pull: JsonValue) =>
-    String(pull.headRefName ?? "").startsWith(prefix),
-  );
+  const selected = prefixedPullsFromPages({
+    pages,
+    prefix: String(prefix ?? ""),
+    pageSize,
+  });
+  if (selected.truncated) {
+    throw new Error(
+      `refusing to finalize from a truncated open pull request listing for ${targetRepo}`,
+    );
+  }
+  return selected.pulls;
 }
 
 function hydratePullRequest(targetRepo: JsonValue, pull: LooseRecord) {
@@ -297,7 +316,8 @@ function summarizeChecks(checks: LooseRecord[]) {
   const ignored = ignoredCheckNames();
   const counts: Record<string, number> = {};
   const blockers: LooseRecord[] = [];
-  for (const check of checks) {
+  const latestChecks = selectLatestCheckRuns(checks);
+  for (const check of latestChecks) {
     const name = String(check.name ?? check.context ?? "unknown check");
     const workflow = String(check.workflowName ?? "");
     const ignoredCheck = ignored.has(name) || ignored.has(workflow);
@@ -315,7 +335,7 @@ function summarizeChecks(checks: LooseRecord[]) {
     }
   }
   return {
-    total: checks.length,
+    total: latestChecks.length,
     counts,
     blockers,
   };
@@ -483,12 +503,7 @@ function loadPublishedRecords() {
     .filter((name: string) => name.endsWith(".json"))
     .flatMap((name: string) => {
       const file = path.join(runsDir, name);
-      try {
-        const data = JSON.parse(fs.readFileSync(file, "utf8"));
-        return Array.isArray(data) ? data : [data];
-      } catch {
-        return [];
-      }
+      return parseResultRecordText(fs.readFileSync(file, "utf8"), file);
     })
     .filter((record: JsonValue) => record && typeof record === "object");
 }
@@ -681,22 +696,13 @@ function dispatchRepair(candidate: LooseRecord) {
 
 function readDispatchLedger() {
   const filePath = path.join(repoRoot(), "results", "finalize-open-prs-dispatch.json");
-  if (!fs.existsSync(filePath)) return { attempts: [] };
-  try {
-    const data = JSON.parse(fs.readFileSync(filePath, "utf8"));
-    return { attempts: Array.isArray(data.attempts) ? data.attempts : [] };
-  } catch {
-    return { attempts: [] };
-  }
+  return { attempts: readAttemptLedger(filePath).attempts };
 }
 
 function writeDispatchLedger(ledger: LooseRecord) {
-  const resultsDir = path.join(repoRoot(), "results");
-  fs.mkdirSync(resultsDir, { recursive: true });
-  fs.writeFileSync(
-    path.join(resultsDir, "finalize-open-prs-dispatch.json"),
-    `${JSON.stringify({ attempts: ledger.attempts }, null, 2)}\n`,
-  );
+  writeJsonFileAtomic(path.join(repoRoot(), "results", "finalize-open-prs-dispatch.json"), {
+    attempts: ledger.attempts ?? [],
+  });
 }
 
 function clusterIdFromBranch(branch: string) {

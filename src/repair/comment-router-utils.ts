@@ -42,7 +42,7 @@ export function hasSuccessfulDispatchExecutionJob(jobs: LooseRecord[], requiredJ
 
 export function summarizeChecks(checks: LooseRecord[]) {
   const ignored = ignoredCheckNames();
-  const latestChecks = latestCheckRuns(checks);
+  const latestChecks = selectLatestCheckRuns(checks);
   const counts: Record<string, number> = {};
   const blockers: LooseRecord[] = [];
   const pending: LooseRecord[] = [];
@@ -103,7 +103,7 @@ function isExternalActionRequiredCheck(check: LooseRecord) {
   return false;
 }
 
-function latestCheckRuns(checks: LooseRecord[]) {
+export function selectLatestCheckRuns(checks: LooseRecord[]) {
   const byKey = new Map<string, LooseRecord>();
   for (const check of checks) {
     const key = checkIdentity(check);
@@ -142,18 +142,57 @@ export function shouldSuppressProcessedCommentVersion(entry: LooseRecord) {
   return true;
 }
 
+const DISPATCH_CLOCK_SKEW_MS = 5_000;
+
+export function workflowRunHistoryCoversClaim({
+  runs,
+  claimedAt,
+  reachedEnd,
+}: {
+  runs: LooseRecord[];
+  claimedAt: unknown;
+  reachedEnd: boolean;
+}): boolean {
+  if (reachedEnd) return true;
+  const claimedAtMs = Date.parse(String(claimedAt ?? ""));
+  if (!Number.isFinite(claimedAtMs)) return false;
+  let oldest = Number.POSITIVE_INFINITY;
+  for (const run of runs) {
+    const createdAtMs = Date.parse(String(run?.created_at ?? run?.createdAt ?? ""));
+    if (Number.isFinite(createdAtMs)) oldest = Math.min(oldest, createdAtMs);
+  }
+  return Number.isFinite(oldest) && oldest <= claimedAtMs - DISPATCH_CLOCK_SKEW_MS;
+}
+
+export function actionJobsCoverRequestedPage({
+  fetched,
+  pageLength,
+  pageSize,
+  totalCount,
+}: {
+  fetched: number;
+  pageLength: number;
+  pageSize: number;
+  totalCount: number | null;
+}): boolean {
+  if (totalCount !== null && Number.isFinite(totalCount)) return fetched >= totalCount;
+  return pageLength < pageSize;
+}
+
 export function dispatchClaimDecision({
   claim,
   runs,
   expectedTitle,
   nowMs = Date.now(),
   graceMs = 300_000,
+  historyTruncated = false,
 }: {
   claim: LooseRecord | null;
   runs: LooseRecord[];
   expectedTitle: string;
   nowMs?: number;
   graceMs?: number;
+  historyTruncated?: boolean;
 }) {
   if (!claim) return { action: "dispatch", run: null };
   const normalizedGraceMs = Number.isFinite(graceMs) ? Math.max(0, graceMs) : 300_000;
@@ -164,7 +203,7 @@ export function dispatchClaimDecision({
     return (
       Number.isFinite(claimedAtMs) &&
       Number.isFinite(createdAtMs) &&
-      createdAtMs >= claimedAtMs - 5_000
+      createdAtMs >= claimedAtMs - DISPATCH_CLOCK_SKEW_MS
     );
   });
   const successfulRun = matchingRuns.find(
@@ -179,6 +218,11 @@ export function dispatchClaimDecision({
     ),
   );
   if (activeRun) return { action: "wait", run: null };
+  const incompleteRun = matchingRuns.find(
+    (run) =>
+      run.dispatch_execution_incomplete === true && run.dispatch_execution_verified === false,
+  );
+  if (incompleteRun || historyTruncated) return { action: "wait", run: null };
   if (Number.isFinite(claimedAtMs) && nowMs - claimedAtMs >= normalizedGraceMs) {
     return { action: "dispatch", run: null };
   }
@@ -301,15 +345,36 @@ function ignoredCheckNames() {
 
 export function readLedger(file: JsonValue) {
   if (!fs.existsSync(file)) return { updated_at: null, commands: [] };
+  const document = readLedgerDocument(String(file), "commands");
+  return { updated_at: document.updatedAt, commands: document.collection };
+}
+
+export function readAttemptLedger(file: string) {
+  if (!fs.existsSync(file)) return { updated_at: null, attempts: [] };
+  const document = readLedgerDocument(file, "attempts");
+  return { updated_at: document.updatedAt, attempts: document.collection };
+}
+
+function readLedgerDocument(file: string, collectionKey: "commands" | "attempts") {
+  let data: unknown;
   try {
-    const data = JSON.parse(fs.readFileSync(file, "utf8"));
-    return {
-      updated_at: data.updated_at ?? null,
-      commands: Array.isArray(data.commands) ? data.commands : [],
-    };
-  } catch {
-    return { updated_at: null, commands: [] };
+    data = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (error) {
+    throw corruptLedgerError(file, error);
   }
+  if (!isPlainRecord(data) || !Array.isArray(data[collectionKey])) {
+    throw corruptLedgerError(file);
+  }
+  return { updatedAt: data.updated_at ?? null, collection: data[collectionKey] };
+}
+
+function corruptLedgerError(file: string, error?: unknown) {
+  const detail = error instanceof Error ? `: ${error.message}` : "";
+  return new Error(`refusing to treat corrupt ledger ${file} as empty${detail}`);
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 export function appendLedger(current: LooseRecord, entries: LooseRecord[]) {
@@ -365,6 +430,7 @@ export function appendLedger(current: LooseRecord, entries: LooseRecord[]) {
     const key = ledgerEntryKey(entry);
     const previous = byCommentVersion.get(key);
     if (previous && stableLedgerEntry(previous) === stableLedgerEntry(entry)) continue;
+    if (previous) byCommentVersion.delete(key);
     byCommentVersion.set(key, entry);
     changed = true;
   }
@@ -417,9 +483,89 @@ function compactLedgerActions(actions: JsonValue) {
     .filter((action: LooseRecord) => action.action || action.status);
 }
 
+export function writeJsonFileAtomic(file: string, data: unknown) {
+  const directory = path.dirname(file);
+  fs.mkdirSync(directory, { recursive: true });
+  const temp = path.join(
+    directory,
+    `.${path.basename(file)}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`,
+  );
+  const payload = `${JSON.stringify(data, null, 2)}\n`;
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(temp, "w");
+    fs.writeFileSync(fd, payload);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(temp, file);
+  } catch (error) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Keep the original write error.
+      }
+    }
+    fs.rmSync(temp, { force: true });
+    throw error;
+  }
+}
+
 export function writeLedger(file: JsonValue, current: LooseRecord) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, `${JSON.stringify(current, null, 2)}\n`);
+  writeJsonFileAtomic(String(file), current);
+}
+
+export function prefixedPullsFromPages({
+  pages,
+  prefix,
+  pageSize,
+}: {
+  pages: LooseRecord[][];
+  prefix: string;
+  pageSize: number;
+}): { pulls: LooseRecord[]; truncated: boolean } {
+  const pullsByNumber = new Map<string, LooseRecord>();
+  for (const page of pages) {
+    for (const pull of page) {
+      if (!String(pull?.headRefName ?? "").startsWith(prefix)) continue;
+      pullsByNumber.set(String(pull?.number), pull);
+    }
+  }
+  const lastPage = pages.length > 0 ? pages[pages.length - 1]! : [];
+  return {
+    pulls: [...pullsByNumber.values()],
+    truncated: pages.length > 0 && lastPage.length >= pageSize,
+  };
+}
+
+export function searchResultCoversAll({
+  fetched,
+  totalCount,
+  incomplete,
+  reachedEnd,
+}: {
+  fetched: number;
+  totalCount: number;
+  incomplete: boolean;
+  reachedEnd: boolean;
+}): boolean {
+  if (incomplete) return false;
+  if (Number.isFinite(totalCount)) return fetched >= totalCount;
+  return reachedEnd;
+}
+
+export function parseResultRecordText(text: string, label = "result record"): unknown[] {
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch (error) {
+    const detail = error instanceof Error ? `: ${error.message}` : "";
+    throw new Error(`refusing to ignore unreadable result record ${label}${detail}`);
+  }
+  if (Array.isArray(data)) return data.filter((record) => record && typeof record === "object");
+  if (data && typeof data === "object") return [data];
+  throw new Error(`refusing to ignore unreadable result record ${label}`);
 }
 
 export function writeReportFile(root: string, data: LooseRecord) {
