@@ -8,7 +8,13 @@ import { repoSlug } from "./comment-router-core.js";
 import { isAllowedMutationActor, writePayload } from "./comment-router-utils.js";
 import { ghJsonWithRetry, ghPagedWithRetry, ghText } from "./github-cli.js";
 import type { JsonValue, LooseRecord } from "./json-types.js";
-import { parseArgs, parseJob, repoRoot } from "./lib.js";
+import {
+  formatGitHubOutput,
+  parseArgs,
+  parseJob,
+  repoRoot,
+  strictPositiveInteger,
+} from "./lib.js";
 
 const PROGRESS_START = "<!-- clawsweeper-issue-implementation-progress:start -->";
 const PROGRESS_END = "<!-- clawsweeper-issue-implementation-progress:end -->";
@@ -259,8 +265,8 @@ function stringArg(value: JsonValue) {
 }
 
 function positiveInteger(value: JsonValue) {
-  const parsed = Number(value);
-  if (!Number.isInteger(parsed) || parsed <= 0) {
+  const parsed = strictPositiveInteger(value);
+  if (parsed === null) {
     throw new Error(`invalid issue number: ${value}`);
   }
   return parsed;
@@ -292,7 +298,7 @@ function currentActionsRunUrl() {
 function writeStepOutput(name: string, value: string) {
   const output = process.env.GITHUB_OUTPUT;
   if (!output) return;
-  fs.appendFileSync(output, `${name}=${value}\n`);
+  fs.appendFileSync(output, formatGitHubOutput(name, value));
 }
 
 function errorText(error: unknown) {

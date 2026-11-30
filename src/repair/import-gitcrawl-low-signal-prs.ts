@@ -5,10 +5,15 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { hasSecuritySignalText, parseArgs, repoRoot } from "./lib.js";
+import { isSafeGitHubRepo } from "./github-ref.js";
 import { renderJobIntentFrontmatter } from "./job-intent.js";
 
 const args = parseArgs(process.argv.slice(2));
 const repo = String(args.repo ?? "openclaw/openclaw");
+if (!isSafeGitHubRepo(repo)) {
+  console.error("invalid repo: expected owner/name");
+  process.exit(2);
+}
 const dbPath = resolveGitcrawlDbPath(repo, typeof args.db === "string" ? args.db : undefined);
 const outDir = path.resolve(
   String(args.out ?? path.join(repoRoot(), "jobs", repo.split("/")[0] ?? "unknown", "inbox")),

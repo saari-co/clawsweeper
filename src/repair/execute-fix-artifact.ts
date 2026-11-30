@@ -48,7 +48,12 @@ import {
 } from "./automerge-shepherd.js";
 import { automergeOutcomeReviewedShaFromResult } from "./automerge-outcome.js";
 import { isCanonicalLandingNeedsHumanText } from "./comment-router-core.js";
-import { parsePullRequestUrl, pullRequestNumberFromUrl } from "./github-ref.js";
+import {
+  isSafeGitHubHeadRef,
+  isSafeGitHubRepo,
+  parsePullRequestUrl,
+  pullRequestNumberFromUrl,
+} from "./github-ref.js";
 import {
   clawsweeperGitUserEmail,
   clawsweeperGitUserName,
@@ -507,6 +512,20 @@ if (scopeBlock) {
 }
 
 const sourceBranchPreflight = preflightRepairSourceBranchWrite(fixArtifact);
+if (sourceBranchPreflight.status === "blocked") {
+  report.source_branch_preflight = sourceBranchPreflight;
+  report.status = "blocked";
+  report.reason = sourceBranchPreflight.reason;
+  report.actions.push({
+    action: "repair_contributor_branch",
+    status: "blocked",
+    target: sourceBranchPreflight.source_pr,
+    repair_strategy: "repair_contributor_branch",
+    reason: sourceBranchPreflight.reason,
+  });
+  writeReport(report, resultPath);
+  process.exit(0);
+}
 if (sourceBranchPreflight.status === "replace_uneditable_branch") {
   report.source_branch_preflight = sourceBranchPreflight;
   report.actions.push({
@@ -844,8 +863,16 @@ function preflightRepairSourceBranchWrite(fixArtifact: LooseRecord) {
   };
 }
 
-function executeRepairBranch({ fixArtifact, targetDir }: LooseRecord) {
+function readFixBaseBranch(): string {
   const baseBranch = String(process.env.CLAWSWEEPER_FIX_BASE_BRANCH ?? DEFAULT_BASE_BRANCH);
+  if (!isSafeGitHubHeadRef(baseBranch)) {
+    throw new Error(`unsafe fix base branch: ${JSON.stringify(baseBranch)}`);
+  }
+  return baseBranch;
+}
+
+function executeRepairBranch({ fixArtifact, targetDir }: LooseRecord) {
+  const baseBranch = readFixBaseBranch();
   const sourcePr = firstSourcePullRequest(fixArtifact);
   logProgress("repairing contributor branch", { source_pr: sourcePr.url, base_branch: baseBranch });
   const pull = fetchPullRequest(result.repo, sourcePr.number);
@@ -1144,7 +1171,7 @@ function openReplacementPrFromPreparedRepairCheckout({
   prep,
   fallbackReason,
 }: LooseRecord) {
-  const baseBranch = String(process.env.CLAWSWEEPER_FIX_BASE_BRANCH ?? DEFAULT_BASE_BRANCH);
+  const baseBranch = readFixBaseBranch();
   const contributorCredits = sourceContributorCredits({
     fixArtifact,
     targetDir,
@@ -1463,19 +1490,24 @@ function branchUpdateState({ targetDir, sourceHead }: LooseRecord) {
 }
 
 function repairBranchPushArgs({ pull, rewritten }: LooseRecord) {
-  const remote = `https://github.com/${pull.head.repo.full_name}.git`;
-  if (!rewritten) return ["push", remote, `HEAD:${pull.head.ref}`];
+  const fullName = String(pull.head?.repo?.full_name ?? "");
+  const headRef = String(pull.head?.ref ?? "");
+  if (!isSafeGitHubRepo(fullName) || !isSafeGitHubHeadRef(headRef)) {
+    throw new Error(
+      `unsafe source PR head: ${JSON.stringify(fullName)} ${JSON.stringify(headRef)}`,
+    );
+  }
+  const remote = `https://github.com/${fullName}.git`;
+  if (!rewritten) return ["push", remote, `HEAD:${headRef}`];
   const headSha = String(pull.head?.sha ?? "");
   if (!/^[0-9a-f]{40}$/i.test(headSha)) {
-    throw new Error(
-      `cannot force-with-lease repair branch ${pull.head.ref}: source head sha is missing`,
-    );
+    throw new Error(`cannot force-with-lease repair branch ${headRef}: source head sha is missing`);
   }
   return [
     "push",
-    `--force-with-lease=refs/heads/${pull.head.ref}:${headSha}`,
+    `--force-with-lease=refs/heads/${headRef}:${headSha}`,
     remote,
-    `HEAD:${pull.head.ref}`,
+    `HEAD:${headRef}`,
   ];
 }
 
@@ -1500,7 +1532,7 @@ function executeReplacementBranch({
   supersedeSources,
   fallbackReason,
 }: LooseRecord) {
-  const baseBranch = String(process.env.CLAWSWEEPER_FIX_BASE_BRANCH ?? DEFAULT_BASE_BRANCH);
+  const baseBranch = readFixBaseBranch();
   const contributorCredits = sourceContributorCredits({
     fixArtifact,
     targetDir,

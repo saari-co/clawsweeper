@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { repoRoot } from "./paths.js";
@@ -458,6 +459,26 @@ export function parseArgs(argv: string[]): CliArgs {
     }
   }
   return args;
+}
+
+export function strictPositiveInteger(value: unknown): number | null {
+  const text = String(value ?? "").trim();
+  if (!/^[1-9]\d*$/.test(text)) return null;
+  const number = Number(text);
+  return Number.isSafeInteger(number) ? number : null;
+}
+
+export function formatGitHubOutput(name: string, value: string): string {
+  if (!/^[A-Za-z0-9_]+$/.test(name)) {
+    throw new Error(`invalid GitHub output name: ${name}`);
+  }
+  const text = String(value);
+  if (!/[\r\n]/.test(text)) return `${name}=${text}\n`;
+  let delimiter = `ghadelim_${crypto.randomBytes(8).toString("hex")}`;
+  while (text.includes(delimiter)) {
+    delimiter = `ghadelim_${crypto.randomBytes(8).toString("hex")}`;
+  }
+  return `${name}<<${delimiter}\n${text}\n${delimiter}\n`;
 }
 
 export function assertAllowedOwner(repo: string, allowedOwner?: string) {

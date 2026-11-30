@@ -4,8 +4,15 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { parseArgs, parseJob, repoRoot, validateJob } from "./lib.js";
-import { ghErrorText, ghJsonWithRetry } from "./github-cli.js";
+import {
+  formatGitHubOutput,
+  parseArgs,
+  parseJob,
+  repoRoot,
+  strictPositiveInteger,
+  validateJob,
+} from "./lib.js";
+import { ghErrorText, ghJsonWithRetry, ghPagedWithRetry } from "./github-cli.js";
 import {
   issueImplementationJobBranch,
   issueImplementationJobPath,
@@ -692,10 +699,10 @@ function liveIssueContext({
     "--method",
     "GET",
   ]);
-  const comments = ghJsonWithRetry([
-    "api",
+  const comments = ghPagedWithRetry(
     `repos/${owner}/${name}/issues/${number}/comments?per_page=100`,
-  ]);
+    { attempts: 3 },
+  );
   const branch = issueImplementationJobBranch(repo, number);
   const existingBranchPrs = ghJsonWithRetry(
     [
@@ -947,12 +954,12 @@ function strongestBlockerClass(blockers: string[]): "soft" | "hard" {
 function writeStepOutputs(values: Record<string, JsonValue>) {
   const output = process.env.GITHUB_OUTPUT;
   if (!output) return;
-  const lines: string[] = [];
+  let body = "";
   for (const [key, value] of Object.entries(values)) {
-    const text = typeof value === "string" ? value : JSON.stringify(value);
-    lines.push(`${key}=${text}`);
+    const text = typeof value === "string" ? value : (JSON.stringify(value) ?? "");
+    body += formatGitHubOutput(key, text);
   }
-  fs.appendFileSync(output, `${lines.join("\n")}\n`);
+  fs.appendFileSync(output, body);
 }
 
 function isProtectedLabel(label: string): boolean {
@@ -1022,8 +1029,8 @@ function candidateKindArg(): CandidateKind {
 }
 
 function positiveInteger(value: string, label: string): number {
-  const number = Number(value);
-  if (!Number.isInteger(number) || number <= 0) die(`invalid ${label}: ${value}`);
+  const number = strictPositiveInteger(value);
+  if (number === null) die(`invalid ${label}: ${value}`);
   return number;
 }
 
