@@ -43,6 +43,24 @@ export function shouldRetryGh(error: unknown): boolean {
   return ghRetryKind(error) !== "none";
 }
 
+const AMBIGUOUS_GH_TRANSPORT_PATTERNS = [
+  /unexpected EOF/i,
+  /connection reset/i,
+  /\bECONNRESET\b/i,
+  /\bETIMEDOUT\b/i,
+  /\bi\/o timeout\b/i,
+  /timed out/i,
+  /\btimeout\b/i,
+];
+
+export function shouldRetryGhCommand(args: readonly string[], error: unknown): boolean {
+  const kind = ghRetryKind(error);
+  if (kind === "none") return false;
+  if (kind === "throttle") return true;
+  if (isNonIdempotentGhWrite(args) && isAmbiguousGhTransport(error)) return false;
+  return true;
+}
+
 export function isLockedConversationCommentError(error: unknown): boolean {
   const message = ghErrorText(error);
   return (
@@ -72,6 +90,26 @@ export function ghRetryWaitMs(kind: GhRetryKind, attempt: number): number {
 export function summarizeGhArgs(args: readonly string[]): string {
   if (args[0] === "api" && args[1]) return `gh api ${args[1]}`;
   return `gh ${args.slice(0, 3).join(" ")}`;
+}
+
+function isNonIdempotentGhWrite(args: readonly string[]): boolean {
+  if (args[0] === "workflow" && args[1] === "run") return true;
+  return ghCommandMethod(args) === "POST";
+}
+
+function ghCommandMethod(args: readonly string[]): string {
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index] ?? "";
+    if (arg === "--method" || arg === "-X") return (args[index + 1] ?? "").toUpperCase();
+    if (arg.startsWith("--method=")) return arg.slice("--method=".length).toUpperCase();
+    if (arg.startsWith("-X") && arg.length > 2) return arg.slice(2).toUpperCase();
+  }
+  return "";
+}
+
+function isAmbiguousGhTransport(error: unknown): boolean {
+  const message = ghErrorText(error);
+  return AMBIGUOUS_GH_TRANSPORT_PATTERNS.some((pattern) => pattern.test(message));
 }
 
 function ghErrorText(error: unknown): string {

@@ -46,6 +46,7 @@ import {
   isGitHubNotFoundError,
   isGitHubRequiresAuthenticationError,
   isLockedConversationCommentError,
+  shouldRetryGhCommand,
   summarizeGhArgs,
 } from "./github-retry.js";
 import { parseGhJson, parseGhJsonLines } from "./github-json.js";
@@ -2250,7 +2251,7 @@ function ghWithRetry(args: string[], attempts = 12): string {
     } catch (error) {
       lastError = error;
       const retryKind = ghRetryKind(error);
-      if (retryKind === "none" || attempt === attempts - 1) throw error;
+      if (!shouldRetryGhCommand(args, error) || attempt === attempts - 1) throw error;
       const waitMs = ghRetryWaitMs(retryKind, attempt);
       const retryLabel =
         retryKind === "throttle" ? "GitHub throttled" : "Transient GitHub API failure";
@@ -2274,7 +2275,7 @@ function ghRawWithRetry(args: string[], attempts = 12): string {
     } catch (error) {
       lastError = error;
       const retryKind = ghRetryKind(error);
-      if (retryKind === "none" || attempt === attempts - 1) throw error;
+      if (!shouldRetryGhCommand(args, error) || attempt === attempts - 1) throw error;
       const waitMs = ghRetryWaitMs(retryKind, attempt);
       console.error(
         `Transient GitHub workflow dispatch failure; retrying ${summarizeGhArgs(args)} in ${Math.round(waitMs / 1000)}s`,

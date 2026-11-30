@@ -1,4 +1,4 @@
-import { closeSync, ftruncateSync, openSync, writeSync } from "node:fs";
+import { closeSync, ftruncateSync, openSync, readSync, writeSync } from "node:fs";
 
 export const DEFAULT_CODEX_OUTPUT_FILE_BYTES = 128 * 1024 * 1024;
 export const DEFAULT_CODEX_OUTPUT_TAIL_BYTES = 64 * 1024;
@@ -22,7 +22,7 @@ export function openCodexOutputCapture(
   options: { maxFileBytes?: number; tailBytes?: number } = {},
 ): CodexOutputCapture {
   return {
-    file: openSync(filePath, "w"),
+    file: openSync(filePath, "w+"),
     maxFileBytes: normalizedMaxFileBytes(options.maxFileBytes),
     tailBytes: normalizedTailBytes(options.tailBytes),
     writtenBytes: 0,
@@ -43,10 +43,15 @@ export function appendCodexOutputCapture(capture: CodexOutputCapture, chunk: Buf
 export function closeCodexOutputCapture(capture: CodexOutputCapture): void {
   try {
     if (capture.truncated) {
-      const tail = capture.tail.subarray(
-        Math.max(0, capture.tail.length - availableTailBytes(capture.maxFileBytes)),
+      const tail = utf8SafeSlice(
+        capture.tail.subarray(
+          Math.max(0, capture.tail.length - availableTailBytes(capture.maxFileBytes)),
+        ),
       );
-      const headBytes = capture.maxFileBytes - TRUNCATION_MARKER.length - tail.length;
+      const headBytes = alignFileCut(
+        capture.file,
+        capture.maxFileBytes - TRUNCATION_MARKER.length - tail.length,
+      );
       ftruncateSync(capture.file, headBytes);
       writeAll(capture.file, TRUNCATION_MARKER, headBytes);
       writeAll(capture.file, tail, headBytes + TRUNCATION_MARKER.length);
@@ -57,7 +62,7 @@ export function closeCodexOutputCapture(capture: CodexOutputCapture): void {
 }
 
 export function codexOutputTail(capture: CodexOutputCapture): string {
-  return capture.tail.toString("utf8");
+  return utf8SafeSlice(capture.tail).toString("utf8");
 }
 
 function appendTail(current: Buffer, chunk: Buffer, maxBytes: number): Buffer {
@@ -80,6 +85,49 @@ function normalizedTailBytes(value: number | undefined): number {
 
 function availableTailBytes(maxFileBytes: number): number {
   return Math.max(0, maxFileBytes - TRUNCATION_MARKER.length);
+}
+
+function utf8SequenceLength(lead: number): number {
+  if (lead < 0x80) return 1;
+  if (lead < 0xc2) return 0;
+  if (lead < 0xe0) return 2;
+  if (lead < 0xf0) return 3;
+  if (lead < 0xf5) return 4;
+  return 0;
+}
+
+function alignedUtf8Start(buffer: Buffer): number {
+  let start = 0;
+  while (start < buffer.length && ((buffer[start] ?? 0) & 0xc0) === 0x80) start += 1;
+  return start;
+}
+
+function alignedUtf8End(buffer: Buffer): number {
+  const window = Math.min(4, buffer.length);
+  for (let offset = 1; offset <= window; offset += 1) {
+    const index = buffer.length - offset;
+    const byte = buffer[index] ?? 0;
+    if ((byte & 0xc0) === 0x80) continue;
+    const needed = utf8SequenceLength(byte);
+    if (needed > 1 && index + needed > buffer.length) return index;
+    return buffer.length;
+  }
+  return buffer.length;
+}
+
+function utf8SafeSlice(buffer: Buffer): Buffer {
+  const start = alignedUtf8Start(buffer);
+  const end = alignedUtf8End(buffer.subarray(start));
+  return buffer.subarray(start, start + end);
+}
+
+function alignFileCut(file: number, headBytes: number): number {
+  if (headBytes <= 0) return 0;
+  const lookback = Math.min(4, headBytes);
+  const chunk = Buffer.alloc(lookback);
+  const read = readSync(file, chunk, 0, lookback, headBytes - lookback);
+  if (read <= 0) return headBytes;
+  return headBytes - read + alignedUtf8End(chunk.subarray(0, read));
 }
 
 function writeAll(file: number, value: Buffer, position?: number): void {

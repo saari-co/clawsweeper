@@ -40,6 +40,19 @@ export function codexSpawnInvocation(
   });
 }
 
+const CODEX_PIPE_SHUTDOWN_CODES = new Set([
+  "EPIPE",
+  "ECONNRESET",
+  "EOF",
+  "ERR_STREAM_PREMATURE_CLOSE",
+]);
+
+export function isCodexPipeShutdownError(error: unknown): boolean {
+  if (!error || typeof error !== "object" || !("code" in error)) return false;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === "string" && CODEX_PIPE_SHUTDOWN_CODES.has(code);
+}
+
 export function terminateCodexProcessTree(
   child: ChildProcess,
   signal: NodeJS.Signals = "SIGTERM",

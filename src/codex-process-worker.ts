@@ -6,7 +6,11 @@ import {
   codexOutputTail,
   openCodexOutputCapture,
 } from "./codex-output-capture.js";
-import { spawnCodex, terminateCodexProcessTree } from "./codex-spawn.js";
+import {
+  isCodexPipeShutdownError,
+  spawnCodex,
+  terminateCodexProcessTree,
+} from "./codex-spawn.js";
 
 interface WorkerOptions {
   args: string[];
@@ -48,7 +52,7 @@ child.stderr.on("data", (chunk: Buffer) => {
 });
 child.stdin.on("error", () => {});
 pipeline(process.stdin, child.stdin, (error) => {
-  if (error && !terminating && !spawnError) spawnError = error;
+  if (error && !terminating && !spawnError && !isCodexPipeShutdownError(error)) spawnError = error;
 });
 
 child.once("error", (error) => {
