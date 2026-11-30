@@ -254,12 +254,22 @@ function renderCommandProgressSection(options: Pick<Options, "state" | "detail" 
   const lines = [
     PROGRESS_START,
     "Re-review progress:",
-    `- State: ${options.state}`,
-    `- Detail: ${options.detail}`,
+    `- State: ${progressText(options.state)}`,
+    `- Detail: ${progressText(options.detail)}`,
   ];
-  if (options.runUrl) lines.push(`- Run: ${options.runUrl}`);
+  const runUrl = progressText(options.runUrl);
+  if (runUrl) lines.push(`- Run: ${runUrl}`);
   lines.push(`- Updated: ${new Date().toISOString()}`, PROGRESS_END);
   return lines.join("\n");
+}
+
+function progressText(value: string): string {
+  return value
+    .replaceAll(PROGRESS_START, "")
+    .replaceAll(PROGRESS_END, "")
+    .replace(/[\r\n\u2028\u2029]+/g, " ")
+    .replace(/[ \t\f\v]+/g, " ")
+    .trim();
 }
 
 export function parseOptions(argv: string[]): Options {

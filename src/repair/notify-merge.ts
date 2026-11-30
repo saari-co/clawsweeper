@@ -167,20 +167,28 @@ export function resolveHookAgentUrl(raw: string): string {
 }
 
 export function renderNotificationMessage(notification: MergeNotification): string {
+  const title = notificationLine(notification.title);
   return [
     "Send one concise Discord notification. Do not include a markdown table.",
     "",
     "Event: ClawSweeper merged a pull request.",
-    `Repository: ${notification.repo}`,
-    `Pull request: ${notification.target}${notification.title ? ` ${notification.title}` : ""}`,
-    `URL: ${notification.prUrl}`,
-    `Action: ${notification.action}`,
-    `Reason: ${notification.reason ?? "merged by ClawSweeper"}`,
-    `Merged at: ${notification.mergedAt ?? "unknown"}`,
-    `Merge commit: ${notification.mergeCommitSha ?? "unknown"}`,
-    `Cluster: ${notification.clusterId ?? "unknown"}`,
-    `Workflow run: ${notification.runUrl ?? notification.runId ?? "unknown"}`,
+    `Repository: ${notificationLine(notification.repo)}`,
+    `Pull request: ${notificationLine(notification.target)}${title ? ` ${title}` : ""}`,
+    `URL: ${notificationLine(notification.prUrl)}`,
+    `Action: ${notificationLine(notification.action)}`,
+    `Reason: ${notificationLine(notification.reason, "merged by ClawSweeper")}`,
+    `Merged at: ${notificationLine(notification.mergedAt, "unknown")}`,
+    `Merge commit: ${notificationLine(notification.mergeCommitSha, "unknown")}`,
+    `Cluster: ${notificationLine(notification.clusterId, "unknown")}`,
+    `Workflow run: ${notificationLine(notification.runUrl ?? notification.runId, "unknown")}`,
   ].join("\n");
+}
+
+function notificationLine(value: string | null | undefined, fallback = ""): string {
+  return String(value ?? fallback)
+    .replace(/[\r\n\u2028\u2029]+/g, " ")
+    .replace(/[ \t\f\v]+/g, " ")
+    .trim();
 }
 
 export async function runMergeNotifier(

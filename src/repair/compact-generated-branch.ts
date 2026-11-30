@@ -60,25 +60,39 @@ export function compactGeneratedBranchHistory({
     cwd: targetDir,
   }).trim();
   run("git", ["reset", "--soft", baseSha], { cwd: targetDir });
-  const commitArgs = ["commit", "-m", message];
-  for (const trailer of uniqueStrings([...trailers])) commitArgs.push("-m", trailer);
-  run("git", commitArgs, { cwd: targetDir });
+  try {
+    const commitArgs = ["commit", "-m", message];
+    for (const trailer of uniqueStrings([...trailers])) commitArgs.push("-m", trailer);
+    run("git", commitArgs, { cwd: targetDir });
 
-  const commit = run("git", ["rev-parse", "HEAD"], { cwd: targetDir }).trim();
-  const compactedTree = run("git", ["rev-parse", `${commit}^{tree}`], {
-    cwd: targetDir,
-  }).trim();
-  if (compactedTree !== previousTree) {
-    throw new Error("generated branch compaction changed the reviewed tree");
-  }
-  if (run("git", ["status", "--porcelain"], { cwd: targetDir }).trim()) {
-    throw new Error("generated branch compaction left worktree changes");
-  }
+    const commit = run("git", ["rev-parse", "HEAD"], { cwd: targetDir }).trim();
+    const compactedTree = run("git", ["rev-parse", `${commit}^{tree}`], {
+      cwd: targetDir,
+    }).trim();
+    if (compactedTree !== previousTree) {
+      throw new Error("generated branch compaction changed the reviewed tree");
+    }
+    if (run("git", ["status", "--porcelain"], { cwd: targetDir }).trim()) {
+      throw new Error("generated branch compaction left worktree changes");
+    }
 
-  return {
-    status: "compacted",
-    commit,
-    previous_head: previousHead,
-    previous_commit_count: previousCommitCount,
-  };
+    return {
+      status: "compacted",
+      commit,
+      previous_head: previousHead,
+      previous_commit_count: previousCommitCount,
+    };
+  } catch (error: unknown) {
+    try {
+      run("git", ["reset", "--hard", previousHead], { cwd: targetDir });
+    } catch (restoreError: unknown) {
+      const restoreMessage =
+        restoreError instanceof Error ? restoreError.message : String(restoreError);
+      const messageText = error instanceof Error ? error.message : String(error);
+      throw new Error(
+        `generated branch compaction failed and could not restore ${previousHead}: ${restoreMessage}; original error: ${messageText}`,
+      );
+    }
+    throw error;
+  }
 }

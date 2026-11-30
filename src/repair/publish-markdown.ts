@@ -17,7 +17,15 @@ export function clusterReportPath(record: LooseRecord) {
 
 export function markdownTableLink(label: string, url: string) {
   const safeLabel = tableCell(label || "unknown");
-  return url ? `[${safeLabel}](${url})` : safeLabel;
+  const destination = markdownDestination(url);
+  return destination ? `[${safeLabel}](${destination})` : safeLabel;
+}
+
+function markdownDestination(url: string): string {
+  const text = url.trim();
+  if (!text || /[\u0000-\u001f\u007f\s<>()[\]\\`]/.test(text)) return "";
+  if (/^[a-z][a-z0-9+.-]*:/i.test(text) && !/^https?:\/\//i.test(text)) return "";
+  return text;
 }
 
 export function tableCell(value: JsonValue) {
@@ -50,7 +58,9 @@ export function quote(value: JsonValue) {
 }
 
 export function markdownLink(label: string, url: string) {
-  return `[${String(label).replaceAll("|", "\\|")}](${url})`;
+  const safeLabel = String(label).replaceAll("|", "\\|").replace(/\s+/g, " ").trim();
+  const destination = markdownDestination(url);
+  return destination ? `[${safeLabel}](${destination})` : safeLabel;
 }
 
 export function formatTimestamp(iso: string) {
