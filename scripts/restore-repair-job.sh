@@ -9,6 +9,10 @@ if [ -z "$JOB_PATH" ]; then
   exit 1
 fi
 
+case "$SKIP_TARGET" in
+  *$'\n'*|*$'\r'*|*'%'*|*'::'*) SKIP_TARGET="this worker" ;;
+esac
+
 write_output() {
   local key="$1"
   local value="$2"
@@ -18,6 +22,105 @@ write_output() {
     echo "$key=$value"
   fi
 }
+
+# Bash case globs match "/", so a jobs/*/inbox/*.md check accepts
+# jobs/owner/../../outside/inbox/....md. Walk segments instead.
+unsafe_job_path() {
+  local path="$1"
+  local rest="$path"
+  local segment=""
+  local built=""
+  case "$path" in
+    ""|/*|./*|../*) return 0 ;;
+  esac
+  case "$path" in
+    *$'\n'*|*$'\r'*) return 0 ;;
+  esac
+  while [ -n "$rest" ]; do
+    segment="${rest%%/*}"
+    case "$rest" in
+      */*) rest="${rest#*/}" ;;
+      *) rest="" ;;
+    esac
+    case "$segment" in
+      ""|.|..) return 0 ;;
+      *[!A-Za-z0-9_.-]*) return 0 ;;
+    esac
+    if [ -z "$built" ]; then
+      built="$segment"
+    else
+      built="$built/$segment"
+    fi
+    if [ -L "$built" ]; then
+      return 0
+    fi
+    if [ -n "$rest" ] && [ -e "$built" ] && [ ! -d "$built" ]; then
+      return 0
+    fi
+  done
+  if [ -e "$JOB_PATH" ] && [ ! -f "$JOB_PATH" ]; then
+    return 0
+  fi
+  return 1
+}
+
+stale_job() {
+  write_output job_exists 0
+  echo "::notice title=Stale repair dispatch::Job file '$JOB_PATH' no longer exists on the current state checkout; skipping $SKIP_TARGET."
+  exit 0
+}
+
+if unsafe_job_path "$JOB_PATH"; then
+  echo "Refusing unsafe job path: $JOB_PATH" >&2
+  exit 1
+fi
+
+if [ -f "$JOB_PATH" ]; then
+  write_output job_exists 1
+  exit 0
+fi
+
+filename="${JOB_PATH##*/}"
+owner="${JOB_PATH#jobs/}"
+owner="${owner%%/*}"
+if [ "$JOB_PATH" != "jobs/$owner/inbox/$filename" ]; then
+  stale_job
+fi
+if [[ ! "$filename" =~ ^(automerge|issue|self-heal)-[A-Za-z0-9_.-]+-[1-9][0-9]*\.md$ ]]; then
+  stale_job
+fi
+
+stem="${filename%.md}"
+case "$stem" in
+  automerge-*) kind="automerge"; rest="${stem#automerge-}" ;;
+  issue-*) kind="issue"; rest="${stem#issue-}" ;;
+  self-heal-*) kind="self-heal"; rest="${stem#self-heal-}" ;;
+  *) stale_job ;;
+esac
+number="${rest##*-}"
+repo_slug="${rest%-${number}}"
+repo_name="${repo_slug#${owner}-}"
+if [ -z "$number" ] || [ "$number" = "$rest" ] || [ -z "$repo_name" ] || [ "$repo_name" = "$repo_slug" ]; then
+  stale_job
+fi
+if [[ ! "$repo_name" =~ ^[A-Za-z0-9_.-]+$ ]] || [ "$repo_name" = "." ] || [ "$repo_name" = ".." ]; then
+  stale_job
+fi
+repo="$owner/$repo_name"
+ref="#$number"
+case "$kind" in
+  automerge) branch="clawsweeper/automerge-$repo_slug-$number" ;;
+  issue) branch="clawsweeper/issue-$repo_slug-$number" ;;
+  self-heal) branch="clawsweeper/self-heal-$repo_slug-$number" ;;
+esac
+
+mkdir -p "$(dirname "$JOB_PATH")"
+if [ -L "$(dirname "$JOB_PATH")" ] || [ ! -d "$(dirname "$JOB_PATH")" ]; then
+  echo "Refusing to restore into $(dirname "$JOB_PATH")" >&2
+  exit 1
+fi
+RESTORE_TMP="${JOB_PATH}.restore-$$"
+trap 'rm -f "$RESTORE_TMP"' EXIT
 
 restore_automerge_job() {
   case "$JOB_PATH" in
@@ -39,8 +142,7 @@ restore_automerge_job() {
   repo="$owner/$repo_name"
   ref="#$number"
   branch="clawsweeper/automerge-$repo_slug-$number"
-  mkdir -p "$(dirname "$JOB_PATH")"
-  cat > "$JOB_PATH" <<EOF
+  cat > "$RESTORE_TMP" <<EOF
 ---
 repo: $repo
 cluster_id: automerge-$repo_slug-$number
@@ -110,8 +212,7 @@ restore_issue_implementation_job() {
   repo="$owner/$repo_name"
   ref="#$number"
   branch="clawsweeper/issue-$repo_slug-$number"
-  mkdir -p "$(dirname "$JOB_PATH")"
-  cat > "$JOB_PATH" <<EOF
+  cat > "$RESTORE_TMP" <<EOF
 ---
 repo: $repo
 cluster_id: issue-$repo_slug-$number
@@ -191,8 +292,7 @@ restore_self_heal_job() {
   repo="$owner/$repo_name"
   ref="#$number"
   branch="clawsweeper/self-heal-$repo_slug-$number"
-  mkdir -p "$(dirname "$JOB_PATH")"
-  cat > "$JOB_PATH" <<EOF
+  cat > "$RESTORE_TMP" <<EOF
 ---
 repo: $repo
 cluster_id: self-heal-$repo_slug-$number
@@ -236,18 +336,23 @@ The self-heal exact-head verifier will skip this job unless the durable state fi
 EOF
 }
 
-if [ -f "$JOB_PATH" ]; then
-  write_output job_exists 1
-elif restore_automerge_job; then
-  write_output job_exists 1
-  echo "::notice title=Restored automerge repair job::Job file '$JOB_PATH' was missing from the state checkout; reconstructed it from the workflow input."
-elif restore_issue_implementation_job; then
-  write_output job_exists 1
-  echo "::notice title=Restored issue implementation job::Job file '$JOB_PATH' was missing from the state checkout; reconstructed it from the workflow input."
-elif restore_self_heal_job; then
-  write_output job_exists 1
-  echo "::notice title=Restored self-heal repair job::Job file '$JOB_PATH' was missing from the state checkout; reconstructed a non-mutating placeholder from the workflow input."
-else
-  write_output job_exists 0
-  echo "::notice title=Stale repair dispatch::Job file '$JOB_PATH' no longer exists on the current state checkout; skipping $SKIP_TARGET."
-fi
+case "$kind" in
+  automerge) restore_automerge_job ;;
+  issue) restore_issue_implementation_job ;;
+  self-heal) restore_self_heal_job ;;
+  *) stale_job ;;
+esac
+mv -f "$RESTORE_TMP" "$JOB_PATH"
+trap - EXIT
+write_output job_exists 1
+case "$kind" in
+  automerge)
+    echo "::notice title=Restored automerge repair job::Job file '$JOB_PATH' was missing from the state checkout; reconstructed it from the workflow input."
+    ;;
+  issue)
+    echo "::notice title=Restored issue implementation job::Job file '$JOB_PATH' was missing from the state checkout; reconstructed it from the workflow input."
+    ;;
+  self-heal)
+    echo "::notice title=Restored self-heal repair job::Job file '$JOB_PATH' was missing from the state checkout; reconstructed a non-mutating placeholder from the workflow input."
+    ;;
+esac

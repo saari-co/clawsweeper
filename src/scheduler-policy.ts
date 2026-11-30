@@ -258,6 +258,11 @@ const SCHEDULER_BUCKET_WEIGHTS: ReadonlyArray<readonly [SchedulerBucket, number]
   ["weekly_issue", 1],
 ];
 
+function wholeCapacity(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  return Math.floor(value);
+}
+
 export function selectDueCandidates<
   ItemT extends SchedulerItem,
   ReviewT extends SchedulerExistingReview,
@@ -270,7 +275,7 @@ export function selectDueCandidates<
   ) => number = compareDueCandidates,
   now = Date.now(),
 ): Array<SchedulerDueCandidate<ItemT, ReviewT>> {
-  const capacity = Math.max(0, limit);
+  const capacity = wholeCapacity(limit);
   if (capacity === 0) return [];
   const buckets = new Map<SchedulerBucket, Array<SchedulerDueCandidate<ItemT, ReviewT>>>();
   for (const [bucket] of SCHEDULER_BUCKET_WEIGHTS) buckets.set(bucket, []);
@@ -329,8 +334,8 @@ export function appendFloorBackfillCandidates<
   backfill: Array<SchedulerDueCandidate<ItemT, ReviewT>>,
   options: { activeFloor: number; capacity: number },
 ): Array<SchedulerDueCandidate<ItemT, ReviewT>> {
-  const activeFloor = Math.max(0, Math.floor(options.activeFloor));
-  const capacity = Math.max(0, Math.floor(options.capacity));
+  const activeFloor = wholeCapacity(options.activeFloor);
+  const capacity = wholeCapacity(options.capacity);
   const target = Math.min(activeFloor, capacity);
   if (selected.length >= target) return selected;
   const selectedKeys = new Set(
@@ -374,5 +379,6 @@ export function shouldStopSaturatedPlanScan(options: {
   dueCount: number;
   capacity: number;
 }): boolean {
-  return options.capacity > 0 && options.dueCount >= options.capacity;
+  const capacity = wholeCapacity(options.capacity);
+  return capacity > 0 && options.dueCount >= capacity;
 }

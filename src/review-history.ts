@@ -182,12 +182,13 @@ export function appendReviewHistoryCycle(
 }
 
 function reviewMarkerAttribute(body: string, name: string): string | null {
+  let found: string | null = null;
   let searchFrom = 0;
   while (searchFrom < body.length) {
     const start = body.indexOf("<!--", searchFrom);
-    if (start < 0) return null;
+    if (start < 0) return found;
     const end = body.indexOf("-->", start + 4);
-    if (end < 0) return null;
+    if (end < 0) return found;
     searchFrom = end + 3;
     const inner = body.slice(start + 4, end).trim();
     const lower = inner.toLowerCase();
@@ -198,12 +199,13 @@ function reviewMarkerAttribute(body: string, name: string): string | null {
       const separator = token.indexOf("=");
       if (separator <= 0) continue;
       if (token.slice(0, separator).toLowerCase() === name) {
-        return token.slice(separator + 1) || null;
+        const value = token.slice(separator + 1);
+        if (value) found = value;
+        break;
       }
     }
-    return null;
   }
-  return null;
+  return found;
 }
 
 function hasReviewStatusMarker(body: string): boolean {

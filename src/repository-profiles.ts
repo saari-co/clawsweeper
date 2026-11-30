@@ -147,9 +147,18 @@ function configuredRepositoryProfile(profile: ConfiguredRepositoryProfile): Repo
   return result;
 }
 
+const CANONICAL_REPO = /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/;
+
+function safeRepoSegment(segment: string | undefined): segment is string {
+  return Boolean(
+    segment && segment !== "." && segment !== ".." && /^[a-z0-9_.-]+$/.test(segment),
+  );
+}
+
 function fallbackRepositoryProfile(normalizedTargetRepo: string): RepositoryProfile | undefined {
+  if (!CANONICAL_REPO.test(normalizedTargetRepo)) return undefined;
   const [owner, repoName] = normalizedTargetRepo.split("/");
-  if (!owner || !repoName) return undefined;
+  if (!safeRepoSegment(owner) || !safeRepoSegment(repoName)) return undefined;
 
   const fallback = TARGET_REPOSITORY_CONFIG.genericFallbacks.find(
     (candidate) => candidate.owner === owner,
