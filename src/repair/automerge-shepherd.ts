@@ -68,16 +68,15 @@ export function automergeShepherdReadiness({
     return { status: "waiting", reason: "waiting for exact-head ClawSweeper review pass" };
   }
   if (checkBlock.status === "waiting") return checkBlock;
-  if (view.mergeable && view.mergeable !== "MERGEABLE") {
-    return { status: "waiting", reason: `mergeable state is ${view.mergeable}` };
+  if (view.mergeable !== "MERGEABLE") {
+    return { status: "waiting", reason: `mergeable state is ${view.mergeable || "unknown"}` };
   }
   const mergeStateStatus = String(view.mergeStateStatus ?? "");
-  if (
-    mergeStateStatus &&
-    !["CLEAN", "HAS_HOOKS"].includes(mergeStateStatus) &&
-    mergeStateStatus !== "UNSTABLE"
-  ) {
-    return { status: "waiting", reason: `merge state status is ${mergeStateStatus}` };
+  if (!["CLEAN", "HAS_HOOKS", "UNSTABLE"].includes(mergeStateStatus)) {
+    return {
+      status: "waiting",
+      reason: `merge state status is ${mergeStateStatus || "unknown"}`,
+    };
   }
   return { status: "ready", reason: "checks and exact-head review are ready" };
 }
@@ -108,22 +107,37 @@ function trustedReviewDecisionForHead(comments: JsonValue[], headSha: string) {
   return latest;
 }
 
+const FAILED_CHECK_STATES = new Set([
+  "ACTION_REQUIRED",
+  "CANCELLED",
+  "ERROR",
+  "FAILURE",
+  "STARTUP_FAILURE",
+  "TIMED_OUT",
+]);
+const PASSING_CHECK_CONCLUSIONS = new Set(["NEUTRAL", "SKIPPED", "SUCCESS"]);
+const SETTLED_CHECK_STATUSES = new Set(["COMPLETED", "SUCCESS"]);
+
 function checkBlockReason(checks: JsonValue[]) {
   if (!Array.isArray(checks) || checks.length === 0) {
     return { status: "waiting", reason: "waiting for GitHub checks" };
   }
   const pending: string[] = [];
   const failed: string[] = [];
-  for (const check of checks) {
-    const status = String(check?.status ?? "").toUpperCase();
-    const conclusion = String(check?.conclusion ?? "").toUpperCase();
-    const name = String(check?.name ?? check?.workflowName ?? "check");
-    if (status && status !== "COMPLETED") {
-      pending.push(`${name}:${status}`);
+  for (const check of latestChecks(checks)) {
+    const record = check && typeof check === "object" && !Array.isArray(check) ? check : {};
+    // Commit statuses expose `state`/`context`; check runs expose `status`/`conclusion`.
+    const status = firstCheckText(record.status, record.state).toUpperCase();
+    const conclusion = firstCheckText(record.conclusion).toUpperCase();
+    const name = firstCheckText(record.name, record.context, record.workflowName) || "check";
+    if (status && !SETTLED_CHECK_STATUSES.has(status)) {
+      if (FAILED_CHECK_STATES.has(status)) failed.push(`${name}:${status}`);
+      else pending.push(`${name}:${status}`);
       continue;
     }
     if (
-      ["FAILURE", "ERROR", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"].includes(conclusion)
+      FAILED_CHECK_STATES.has(conclusion) ||
+      (conclusion && !PASSING_CHECK_CONCLUSIONS.has(conclusion))
     ) {
       failed.push(`${name}:${conclusion}`);
     }
@@ -138,6 +152,37 @@ function checkBlockReason(checks: JsonValue[]) {
     };
   }
   return { status: "ready", reason: "" };
+}
+
+function latestChecks(checks: JsonValue[]): JsonValue[] {
+  const byKey = new Map<string, JsonValue>();
+  for (const check of checks) {
+    const record = check && typeof check === "object" && !Array.isArray(check) ? check : {};
+    const name = firstCheckText(record.name, record.context, record.workflowName).toLowerCase();
+    const workflow = firstCheckText(record.workflowName).toLowerCase();
+    const key = `${workflow}\n${name || "check"}`;
+    const previous = byKey.get(key);
+    const previousRecord =
+      previous && typeof previous === "object" && !Array.isArray(previous) ? previous : {};
+    if (!previous || checkTime(record) >= checkTime(previousRecord)) byKey.set(key, check);
+  }
+  return [...byKey.values()];
+}
+
+function checkTime(record: LooseRecord): number {
+  for (const field of ["completedAt", "completed_at", "startedAt", "started_at"]) {
+    const parsed = Date.parse(String(record[field] ?? ""));
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return 0;
+}
+
+function firstCheckText(...values: JsonValue[]): string {
+  for (const value of values) {
+    const text = String(value ?? "").trim();
+    if (text) return text;
+  }
+  return "";
 }
 
 function positiveInt(value: JsonValue, fallback: number) {
