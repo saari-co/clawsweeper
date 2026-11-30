@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { resolveCommand } from "../command.js";
 import { parseArgs, repoRoot } from "./lib.js";
+import { isSafeGitBranchName, isSafeGithubOwner, isSafeGithubRepo } from "./text-utils.js";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -168,6 +169,8 @@ export function filterEligibleRepositories(
     .filter((repository) => config.includePrivate || repository.visibility === "PUBLIC")
     .filter((repository) => !config.requireIssues || repository.hasIssuesEnabled)
     .filter((repository) => repository.defaultBranch !== "")
+    .filter((repository) => isSafeGithubRepo(repository.nameWithOwner.toLowerCase()))
+    .filter((repository) => isSafeGitBranchName(repository.defaultBranch))
     .filter((repository) => !denied.has(repository.nameWithOwner.toLowerCase()))
     .sort((left, right) => left.nameWithOwner.localeCompare(right.nameWithOwner))
     .map((repository) => ({
@@ -196,6 +199,9 @@ export function selectRepositories(
 }
 
 function listOwnerRepositories(owner: string): ListedRepository[] {
+  if (!isSafeGithubOwner(owner)) {
+    throw new Error(`unsafe inventory owner: ${owner}`);
+  }
   const env = inventoryEnv(owner);
   if (!env) {
     console.error(`[target-fanout] skipping ${owner}: missing inventory token`);
@@ -236,6 +242,10 @@ function listedRepository(value: unknown, label: string): ListedRepository {
 }
 
 function workflowDispatchArgs(repository: SelectedRepository, options: FanoutOptions): string[] {
+  const branch = repository.defaultBranch || "main";
+  if (!isSafeGithubRepo(repository.targetRepo) || !isSafeGitBranchName(branch)) {
+    throw new Error(`unsafe fanout target: ${repository.targetRepo}@${branch}`);
+  }
   if (options.mode !== "audit") {
     return [
       "api",
@@ -245,7 +255,7 @@ function workflowDispatchArgs(repository: SelectedRepository, options: FanoutOpt
       "-f",
       `client_payload[target_repo]=${repository.targetRepo}`,
       "-f",
-      `client_payload[target_branch]=${repository.defaultBranch || "main"}`,
+      `client_payload[target_branch]=${branch}`,
       "-f",
       `client_payload[hot_intake]=${options.mode === "hot-intake" ? "true" : "false"}`,
       "-f",

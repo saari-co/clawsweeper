@@ -3,6 +3,7 @@ import type { GitHubRef } from "./github-ref.js";
 import { parsePullRequestUrl } from "./github-ref.js";
 import type { JsonValue } from "./json-types.js";
 import { runCommand as run } from "./command-runner.js";
+import { isSafeGitBranchName } from "./text-utils.js";
 
 const gitNetworkTimeoutMs = Math.max(
   30_000,
@@ -26,7 +27,7 @@ export function firstTargetSourcePullRequest(
 ): GitHubRef | null {
   for (const source of sourcePrs) {
     const parsed = parsePullRequestUrl(source);
-    if (parsed?.repo === repo) return parsed;
+    if (parsed && sameRepository(parsed.repo, repo)) return { ...parsed, repo };
   }
   return null;
 }
@@ -49,8 +50,14 @@ export function checkoutSourcePullRequestHead({
   sourcePr: GitHubRef;
   pull: JsonValue;
 }): SourcePullRequestCheckout {
-  if (sourcePr.repo !== repo) {
+  if (!sameRepository(sourcePr.repo, repo)) {
     throw new Error(`source PR ${sourcePr.url} is not in target repo ${repo}`);
+  }
+  if (!isSafeGitBranchName(branch)) {
+    throw new Error(`unsafe source checkout branch: ${branch}`);
+  }
+  if (!Number.isSafeInteger(sourcePr.number) || sourcePr.number < 1) {
+    throw new Error(`unsafe source pull request number: ${sourcePr.number}`);
   }
 
   const sourceRef = fetchSourcePullRequestHead({ targetDir, sourcePr });
@@ -58,7 +65,10 @@ export function checkoutSourcePullRequestHead({
 
   const sourceHeadSha = currentHead(targetDir);
   const expectedHeadSha = pullRequestHeadSha(pull);
-  if (expectedHeadSha && sourceHeadSha !== expectedHeadSha) {
+  if (!expectedHeadSha) {
+    throw new Error(`source PR #${sourcePr.number} is missing a full head sha`);
+  }
+  if (sourceHeadSha !== expectedHeadSha) {
     throw new Error(
       `source PR #${sourcePr.number} checkout head ${sourceHeadSha} did not match expected ${expectedHeadSha}`,
     );
@@ -70,6 +80,10 @@ export function checkoutSourcePullRequestHead({
     sourceHeadSha,
     expectedHeadSha,
   };
+}
+
+function sameRepository(left: string, right: string): boolean {
+  return left.toLowerCase() === right.toLowerCase();
 }
 
 export function sourcePullRequestFetchSpec(number: number, branch: string): string {

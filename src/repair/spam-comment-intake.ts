@@ -11,6 +11,7 @@ import {
   type SpamScanComment,
 } from "./spam-scanner-core.js";
 import { boolEnv, errorText, stringArg, stringOrNull } from "./openclaw-hook.js";
+import { isSafeGithubRepo } from "./text-utils.js";
 
 export type SpamCommentIntakeDecision =
   | {
@@ -143,6 +144,20 @@ export async function runSpamCommentIntake(
       log,
     });
   }
+  if (!isSafeGithubRepo(dispatchRepo)) {
+    return finish({
+      summary: {
+        status: "failed",
+        dispatched: 0,
+        reason: "unsafe dispatch repository",
+        decision,
+      },
+      writeReport,
+      reportPath,
+      now,
+      log,
+    });
+  }
 
   await dispatchSpamScanner({
     fetcher,
@@ -204,10 +219,26 @@ export function classifySpamCommentActivity({
   if (!targetRepo) {
     return { accepted: false, reason: "missing target repository", comment, target_repo: null };
   }
+  if (!isSafeGithubRepo(targetRepo)) {
+    return {
+      accepted: false,
+      reason: "unsafe target repository",
+      comment,
+      target_repo: targetRepo,
+    };
+  }
   if (!comment.id) {
     return {
       accepted: false,
       reason: "missing issue comment id",
+      comment,
+      target_repo: targetRepo,
+    };
+  }
+  if (!/^[0-9]+$/.test(comment.id)) {
+    return {
+      accepted: false,
+      reason: "unsafe comment id",
       comment,
       target_repo: targetRepo,
     };

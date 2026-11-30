@@ -539,6 +539,8 @@ function classificationHint(item: LooseRecord, job: LooseRecord) {
     ),
   );
   if (canonicalNumbers.has(item.number)) return "canonical_hint";
+  if (item.hydration_error || item.state === "unavailable") return "hydration_failed";
+  if (item.state === "unknown") return "unhydrated";
   if (item.state !== "open") return "already_closed";
   if (job.frontmatter.triage_policy === "low_signal_prs" && item.kind === "pull_request") {
     return "low_signal_pr_candidate";
