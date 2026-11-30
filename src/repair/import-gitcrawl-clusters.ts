@@ -5,10 +5,15 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { hasSecuritySignalText, parseArgs, repoRoot } from "./lib.js";
+import { isSafeGitHubRepo } from "./github-ref.js";
 import { renderJobIntentFrontmatter } from "./job-intent.js";
 
 const args = parseArgs(process.argv.slice(2));
 const repo = String(args.repo ?? "openclaw/openclaw");
+if (!isSafeGitHubRepo(repo)) {
+  console.error("invalid repo: expected owner/name");
+  process.exit(2);
+}
 const mode = String(args.mode ?? "plan");
 if (!["plan", "execute", "autonomous"].includes(mode)) {
   console.error("mode must be plan, execute, or autonomous");

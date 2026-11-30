@@ -12,10 +12,17 @@ function listOrNone(items: JsonValue[]) {
 const CLOSING_REFERENCE_PATTERN =
   /\b(?<verb>close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+(?<targets>(?:https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/issues\/\d+|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+|#\d+)(?:\s*,\s*(?:https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/issues\/\d+|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+|#\d+))*)/gi;
 
+const CLOSING_REFERENCE_NEGATION =
+  /(?:\b(?:do|does|did|must|should|shall|will)\s+not|\b(?:don't|doesn't|didn't|won't|cannot|can't)|\bnever|\bwithout|\bnot)\s*$/i;
+
 export function closingReferencesFromMarkdown(body: JsonValue) {
+  const text = String(body ?? "");
   const seen = new Set<string>();
   const references: string[] = [];
-  for (const match of String(body ?? "").matchAll(CLOSING_REFERENCE_PATTERN)) {
+  for (const match of text.matchAll(CLOSING_REFERENCE_PATTERN)) {
+    const index = match.index ?? 0;
+    const prefix = text.slice(Math.max(0, index - 48), index);
+    if (CLOSING_REFERENCE_NEGATION.test(prefix)) continue;
     const verb = String(match.groups?.verb ?? "").trim();
     const targets = String(match.groups?.targets ?? "")
       .split(/\s*,\s*/)
