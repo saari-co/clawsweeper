@@ -55,11 +55,9 @@ export function resolveDailyReportPointer({
   date?: string;
 }): MaintainerReportPointer | null {
   const entries = Array.isArray(index.entries) ? index.entries.map(asJsonObject) : [];
-  const entry =
-    (date
-      ? entries.find((item) => item.period === "day" && item.key === date)
-      : asJsonObject(asJsonObject(index.latest).day)) ??
-    entries.find((item) => item.period === "day");
+  const entry = date
+    ? entries.find((item) => item.period === "day" && item.key === date)
+    : asJsonObject(asJsonObject(index.latest).day);
   if (!entry) return null;
   const key = stringOrNull(entry.key);
   const href = stringOrNull(entry.href);
