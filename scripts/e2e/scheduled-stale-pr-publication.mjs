@@ -131,7 +131,9 @@ export function scheduledStaleFixture({ repo, items, pulls, comments }) {
         return true;
       }
       if (req.method === "GET" && path === `/repos/${repo}/issues`)
-        return reply(url.searchParams.get("page") === "1" ? numbers.map((n) => items.get(n)) : []);
+        return reply(
+          (url.searchParams.get("page") ?? "1") === "1" ? numbers.map((n) => items.get(n)) : [],
+        );
       if (req.method === "GET" && path === `/repos/${repo}/actions/runs`) {
         const pull = [...pulls.values()].find(
           (p) => p.head.sha === url.searchParams.get("head_sha"),

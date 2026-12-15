@@ -50,6 +50,7 @@ test("issue replies omit patch judgments but persist a full version-one decision
   const { reason: _reason, ...owner } = source.likelyOwners[0]!;
   const raw = {
     ...source,
+    processGates: [],
     likelyOwners: [{ ...owner, history: null }],
     agentsPolicyStatus: { status: "found_applied" },
     maintainerDecision: { ...source.maintainerDecision, likelyOwner: { person: "" } },
