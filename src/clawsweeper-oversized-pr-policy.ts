@@ -108,12 +108,14 @@ export function parseOversizedPullRequestEvidence(
   return result.admitted ? null : result.decision;
 }
 
+const oversizedPrNextSteps = `Start a fresh branch from the latest commit on this pull request's base branch. Open one or more focused pull requests against that same base. A maintainer can apply \`${ACCEPTED_LARGE_LABEL}\` to exempt a deliberately large change.`;
+
 export function oversizedPullRequestComment(
   size: OversizedPullRequestEvidence,
   closed = true,
 ): string {
   const n = (value: number) => value.toLocaleString("en-US");
-  return `ClawSweeper ${closed ? "closed" : "proposes closing"} this pull request because it changes ${n(size.additions + size.deletions)} lines (${n(size.additions)} added, ${n(size.deletions)} removed) across ${n(size.changedFiles)} files, above this repository's ${n(size.threshold)}-line limit for review. Changes this large cannot be reviewed safely or scanned within limits and usually indicate a stale branch merged against an old base. Please open a fresh pull request from current \`main\` containing only the intended change, or split it into focused pull requests. A maintainer can apply \`${ACCEPTED_LARGE_LABEL}\` to exempt a deliberately large change.`;
+  return `ClawSweeper ${closed ? "closed" : "proposes closing"} this pull request because it changes ${n(size.additions + size.deletions)} lines (${n(size.additions)} added, ${n(size.deletions)} removed) across ${n(size.changedFiles)} files, above this repository's ${n(size.threshold)}-line limit for review. Changes this large cannot be reviewed safely or scanned within limits and usually indicate a stale branch merged against an old base. ${oversizedPrNextSteps}`;
 }
 
 export function oversizedPullRequestContext(pull: Record<string, unknown>): ItemContext {
@@ -155,8 +157,7 @@ export function oversizedPullRequestDecision(
     ],
     likelyOwners: [],
     risks: [],
-    bestSolution:
-      "Open a focused pull request from current main, split the change, or obtain the maintainer size exemption.",
+    bestSolution: oversizedPrNextSteps,
     maintainerDecision: emptyMaintainerDecision(),
     triagePriority: "none",
     impactLabels: [],
@@ -230,6 +231,33 @@ export function oversizedPullRequestDecision(
     workValidation: [],
     workLikelyFiles: [],
   };
+}
+
+export function oversizedPullRequestMetadata(pull: Record<string, unknown>) {
+  const sha = (pull.head as { sha?: unknown } | undefined)?.sha;
+  const head = typeof sha === "string" && /^[0-9a-f]{40}$/i.test(sha) ? sha : null;
+  const complete =
+    head !== null &&
+    (pull.state === "open" || pull.state === "closed") &&
+    Array.isArray(pull.labels) &&
+    count(pull.additions) &&
+    count(pull.deletions) &&
+    count(pull.changed_files) &&
+    Number.isSafeInteger(pull.additions + pull.deletions);
+  return { head, complete };
+}
+
+// A verified new head alone is sufficient to retire an obsolete edit.
+export function oversizedPullRequestLiveBlock(
+  size: OversizedPullRequestEvidence | null,
+  pull: Record<string, unknown>,
+) {
+  const { head, complete } = oversizedPullRequestMetadata(pull);
+  if (size && head && head.toLowerCase() !== size.head)
+    return { reason: "PR head changed since oversized admission", retryLabelRemoval: false };
+  if (!complete) return { reason: "live PR metadata is incomplete", retryLabelRemoval: true };
+  const reason = oversizedPullRequestLiveBlockReason(size, pull);
+  return reason ? { reason, retryLabelRemoval: false } : null;
 }
 
 export function oversizedPullRequestLiveBlockReason(

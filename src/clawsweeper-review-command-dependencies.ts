@@ -1,3 +1,4 @@
+import type { RequiredDocsSources } from "./issue-docs-close-evidence.js";
 import type { ActionEvent } from "./action-ledger.js";
 import type { ActionEventReasonCode, ActionEventStatus } from "./action-ledger.js";
 import type { Args } from "./clawsweeper-args.js";
@@ -33,6 +34,7 @@ import type { CodexFailureLogKind } from "./clawsweeper-review-runtime.js";
 import type { RepositoryProfile } from "./repository-profiles.js";
 import type { ReviewStructuralPullState } from "./review-structural-cache.js";
 import type { ReviewStructuralRecord } from "./review-structural-cache.js";
+import type { ReviewTokenUsage } from "./review-usage.js";
 
 export interface CreateReviewCommandWorkflowDependencies {
   reviewEnvironment: (sandboxMode: string, preserveCodexAuth?: boolean) => NodeJS.ProcessEnv;
@@ -93,7 +95,7 @@ export interface CreateReviewCommandWorkflowDependencies {
       reviewCacheDigest?: boolean;
       reviewCacheGitDir?: string;
     },
-  ) => ItemContext;
+  ) => ItemContext | Promise<ItemContext>;
   commentId: (comment: Record<string, unknown> | undefined) => number | null;
   completePullChecksContext: (value: unknown) => boolean;
   DEFAULT_PLAN_BATCH_SIZE: 3;
@@ -137,7 +139,7 @@ export interface CreateReviewCommandWorkflowDependencies {
     git: GitInfo;
     reviewPolicy: string;
     reviewModel: string;
-  }) => ReviewStructuralRecord | null;
+  }) => ReviewStructuralRecord | null | Promise<ReviewStructuralRecord | null>;
   finishReviewActionLedger: (options: {
     ledger: ReviewActionLedger;
     error?: unknown;
@@ -158,6 +160,12 @@ export interface CreateReviewCommandWorkflowDependencies {
     findingCount?: number;
     completionReason?: string;
   }) => ActionEvent | null;
+  recordReviewActionLedgerUsage: (
+    ledger: ReviewActionLedger,
+    item: Item,
+    usage: ReviewTokenUsage | null,
+    sourceRevision?: string,
+  ) => void;
   freshDedicatedReviewStartLeases: (options: {
     comments: Record<string, unknown>[];
     itemNumber: number;
@@ -219,6 +227,7 @@ export interface CreateReviewCommandWorkflowDependencies {
     decision: Decision;
     git: GitInfo;
     action: Action;
+    requiredDocsSources?: RequiredDocsSources;
     reviewMode: "propose" | "apply";
     localRange?: boolean;
     snapshotHash: string;
@@ -279,6 +288,7 @@ export interface CreateReviewCommandWorkflowDependencies {
     decision: Decision;
     git: GitInfo;
     runtime?: Pick<ReviewRuntime, "model" | "reasoningEffort">;
+    requiredDocsSources?: RequiredDocsSources;
   }) => Action;
   reviewCodexForcedLoginMethod: (args: Args) => string;
   reviewLeaseStillMatchesContext: (
@@ -319,7 +329,7 @@ export interface CreateReviewCommandWorkflowDependencies {
     workDir: string;
     additionalPrompt?: string;
     proofScratchDir?: string;
-    prompt?: string;
+    prompt?: ReviewPromptBuild;
     reviewEnv?: NodeJS.ProcessEnv;
     promptFileBytes?: number;
     resultFileBytes: number;
@@ -327,6 +337,7 @@ export interface CreateReviewCommandWorkflowDependencies {
     quietLogs?: boolean;
     extraCodexConfig?: string[];
     qualifiedOwnCurrentCheck?: boolean;
+    onUsage?: (usage: ReviewTokenUsage | null) => void;
   }) => Decision;
   selectCandidates: (options: {
     batchSize: number;

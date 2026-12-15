@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { appendFileSync } from "node:fs";
-import { ghJsonWithRetry, ghText } from "./github-cli.js";
+import { ghJsonWithRetry, ghTextWithRetry } from "./github-cli.js";
 import type { LooseRecord } from "./json-types.js";
 import {
   terminalReviewFailureReason,
@@ -10,9 +10,13 @@ import { repoRoot } from "./paths.js";
 import { CLAWSWEEPER_BOT_LOGINS } from "../clawsweeper-bot-identity.js";
 import { isAllowedMutationActor } from "./comment-router/admission.js";
 import { commaSet, issueNumberFromUrl, writePayload } from "./comment-router-utils.js";
-
-const REVIEW_PROGRESS_START = "<!-- clawsweeper-review-progress:start -->";
-const REVIEW_PROGRESS_END = "<!-- clawsweeper-review-progress:end -->";
+import {
+  automaticReviewCompleteSection,
+  automaticReviewStartSection,
+  refreshLegacyReceiptIntro,
+  REVIEW_PROGRESS_START,
+  REVIEW_PROGRESS_END,
+} from "../automatic-review-receipt.js";
 
 export type { TerminalReviewFailureReason } from "../exact-review-failure-reason.js";
 
@@ -32,26 +36,31 @@ if (import.meta.url === `file://${process.argv[1]}`) {
 
 export function terminalReviewStatusCopy(reason: TerminalReviewFailureReason) {
   switch (reason) {
+    case "staging_limit":
+      return {
+        reason:
+          "This pull request is too large for automatic review. A maintainer needs to review it.",
+        next: "",
+      };
     case "findings":
       return {
         reason:
           "The input-safety check rejected material in this revision. No detected value, path, or scanner output is reproduced here.",
-        next: "If this is a genuine credential, remove and rotate it. If it is an intentional test fixture, a maintainer must review and qualify it.",
+        next: "If this is a genuine credential, remove and rotate it. If it is an intentional test fixture, a maintainer must review and qualify it. Once resolved, request a fresh review.",
       };
     case "source_incompatible":
       return {
-        reason: "This revision does not contain a valid exact Codex version pin.",
-        next: "Update or rebase the revision, then request a fresh review.",
-      };
-    case "incomplete_source":
-      return {
-        reason: "ClawSweeper could not verify the complete source for this revision.",
-        next: "No contributor action is requested. Maintainers should inspect the linked workflow run.",
+        reason:
+          "ClawSweeper cannot prepare this revision for review: it has no valid exact Codex version pin, or its tracked files exceed the review checkout size limit.",
+        next: "Fix the pin or shrink the tracked files, then update or rebase the revision and request a fresh review.",
       };
     default:
       return {
-        reason: "The input-safety check could not safely complete for this revision.",
-        next: "No contributor action is requested. Maintainers should inspect the linked workflow run.",
+        reason:
+          reason === "incomplete_source"
+            ? "ClawSweeper could not verify the complete source for this revision."
+            : "The input-safety check could not safely complete for this revision.",
+        next: "Maintainers: inspect the linked workflow run and fix the failure, then request a fresh review or update the scanner policy as appropriate.",
       };
   }
 }
@@ -60,31 +69,17 @@ export function renderReviewProgressSection(
   options: Pick<Options, "state" | "failureReason" | "runUrl">,
 ) {
   if (options.state === "reviewing") {
-    return [
-      REVIEW_PROGRESS_START,
-      "### ClawSweeper review in progress",
-      "",
-      "ClawSweeper is reviewing this revision. This supersedes any previous blocked status.",
-      ...(options.runUrl ? ["", `[View the workflow run](${options.runUrl}).`] : []),
-      REVIEW_PROGRESS_END,
-    ].join("\n");
+    return automaticReviewStartSection(options.runUrl);
   }
   if (options.state === "complete") {
-    return [
-      REVIEW_PROGRESS_START,
-      "### ClawSweeper review complete",
-      "",
-      "ClawSweeper finished reviewing this revision. The review result is being finalized.",
-      ...(options.runUrl ? ["", `[View the workflow run](${options.runUrl}).`] : []),
-      REVIEW_PROGRESS_END,
-    ].join("\n");
+    return automaticReviewCompleteSection(options.runUrl);
   }
   if (options.state === "closed") {
     return [
       REVIEW_PROGRESS_START,
       "### ClawSweeper review ended",
       "",
-      "ClawSweeper stopped reviewing this revision because the pull request closed.",
+      "The pull request closed before ClawSweeper published a verdict for this run.",
       ...(options.runUrl ? ["", `[View the workflow run](${options.runUrl}).`] : []),
       REVIEW_PROGRESS_END,
     ].join("\n");
@@ -101,18 +96,18 @@ export function renderReviewProgressSection(
     "",
     options.failureReason === "source_incompatible"
       ? "ClawSweeper will not retry this unchanged revision."
-      : "Automatic review is on hold, including after source changes. Request a fresh re-review after resolving the failure; maintainers can also release the hold through an intentional scanner-policy update.",
-    "",
-    `**Next step:** ${copy.next}`,
+      : "Automatic review is on hold, including after source changes.",
+    ...(copy.next ? ["", `**Next step:** ${copy.next}`] : []),
     ...(options.runUrl ? ["", `[View the workflow run](${options.runUrl}).`] : []),
     REVIEW_PROGRESS_END,
   ].join("\n");
 }
 
 export function mergeReviewProgressSection(
-  body: string,
+  existingBody: string,
   options: Pick<Options, "state" | "failureReason" | "runUrl">,
 ) {
+  const body = refreshLegacyReceiptIntro(existingBody);
   const section = renderReviewProgressSection(options);
   const start = body.indexOf(REVIEW_PROGRESS_START);
   const end = body.indexOf(REVIEW_PROGRESS_END);
@@ -126,12 +121,21 @@ export function mergeReviewProgressSection(
 
 async function runReviewStatusUpdate(options: Options) {
   const comment = fetchReviewAcknowledgement(options);
-  const body = mergeReviewProgressSection(String(comment.body), options);
+  let state = options.state;
+  if (state === "reviewing" || state === "complete") {
+    const pull = ghJsonWithRetry<{ state: string }>([
+      "api",
+      `repos/${options.repo}/pulls/${options.itemNumber}`,
+    ]);
+    if (pull.state === "closed") state = "closed";
+    else if (pull.state !== "open") throw new Error("could not verify pull request state");
+  }
+  const body = mergeReviewProgressSection(String(comment.body), { ...options, state });
   const updated =
     body === comment.body
       ? comment
       : JSON.parse(
-          ghText([
+          ghTextWithRetry([
             "api",
             `repos/${options.repo}/issues/comments/${options.statusCommentId}`,
             "--method",

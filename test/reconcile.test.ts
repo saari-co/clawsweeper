@@ -90,7 +90,7 @@ if (args[0] === "api" && args[1]?.includes("/issues?state=open")) {
   }
 });
 
-test("scoped publication archives an item closed after hydration without changing unrelated records", () => {
+test("service-selected publication preserves live closed-state checks and scoped reconciliation", () => {
   const root = mkdtempSync(tmpPrefix);
   const recordsDir = join(root, "records", "openclaw-openclaw");
   const itemsDir = join(recordsDir, "items");
@@ -125,24 +125,35 @@ if (args[0] === "api" && args[1]?.endsWith("/issues/2")) {
   try {
     let stdout = "";
     withMockGh(root, ghMock, () => {
-      execFileSync(process.execPath, [
-        "dist/clawsweeper.js",
-        "apply-artifacts",
-        "--target-repo",
-        "openclaw/openclaw",
-        "--artifact-dir",
-        artifactDir,
-        "--items-dir",
-        itemsDir,
-        "--closed-dir",
-        closedDir,
-        "--plans-dir",
-        plansDir,
-        "--skip-dashboard",
-        "--skip-reconcile",
-        "--canonical-record-baseline-dir",
-        canonicalBaselineDir,
-      ]);
+      execFileSync(
+        process.execPath,
+        [
+          "dist/clawsweeper.js",
+          "apply-artifacts",
+          "--target-repo",
+          "openclaw/openclaw",
+          "--artifact-dir",
+          artifactDir,
+          "--items-dir",
+          itemsDir,
+          "--closed-dir",
+          closedDir,
+          "--plans-dir",
+          plansDir,
+          "--skip-dashboard",
+          "--skip-reconcile",
+          "--canonical-record-baseline-dir",
+          canonicalBaselineDir,
+        ],
+        {
+          env: {
+            ...process.env,
+            CLAWSWEEPER_GITCRAWL_ENDPOINT: "http://127.0.0.1:9",
+            CLAWSWEEPER_GITCRAWL_ARCHIVE: "fixture",
+            CLAWSWEEPER_GITCRAWL_READER_TOKEN: "fixture-reader",
+          },
+        },
+      );
       assert.equal(readFileSync(join(itemsDir, "2.md"), "utf8"), report(2, "open"));
       assert.equal(existsSync(join(closedDir, "2.md")), false);
       stdout = execFileSync(
@@ -488,6 +499,90 @@ process.exit(1);
     assert.equal(readFileSync(join(itemsDir, "11.md"), "utf8"), openReport);
     assert.equal(readFileSync(join(closedDir, "12.md"), "utf8"), closedReport);
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("reconcile follows GitHub's cursor link past the 10,000-row page-number limit", () => {
+  const root = mkdtempSync(tmpPrefix);
+  const itemsDir = join(root, "items");
+  const closedDir = join(root, "closed");
+  const plansDir = join(root, "plans");
+  const packetsDir = join(root, "decision-packets");
+  for (const dir of [itemsDir, closedDir, plansDir, packetsDir])
+    mkdirSync(dir, { recursive: true });
+  const total = 10_050;
+  const report = (number: number) =>
+    reportFrontMatter({
+      number,
+      current_state: "open",
+      decision_packet_path: "none",
+      decision_packet_sha256: "none",
+    });
+  // The newest open item sits on page 101; the stale record is no longer open.
+  writeFileSync(join(itemsDir, `${total}.md`), report(total));
+  writeFileSync(join(itemsDir, "20000.md"), report(20_000));
+  // Mirrors GitHub: numbered pages from 100 on are refused, cursor links work.
+  const ghMock = `
+const args = process.argv.slice(2);
+const path = args.find((arg) => arg.includes("/issues?state=open"));
+if (args[0] !== "api" || !path) {
+  process.stderr.write("unexpected gh args: " + JSON.stringify(args) + "\\n");
+  process.exit(1);
+}
+const url = new URL(path, "https://api.github.com/");
+const page = Number(url.searchParams.get("page") ?? "1");
+const after = url.searchParams.get("after");
+if (after === null && page >= 100) {
+  process.stderr.write("gh: Pagination with the page parameter is not supported for large datasets, please use cursor based pagination (after/before) (HTTP 422)\\n");
+  process.exit(1);
+}
+const start = after === null ? (page - 1) * 100 : Number(after);
+const end = Math.min(${total}, start + 100);
+const lines = [];
+for (let number = start + 1; number <= end; number += 1) {
+  lines.push(JSON.stringify({ number, title: "Open item " + number, html_url: "https://github.com/openclaw/openclaw/issues/" + number, created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-02T00:00:00Z", author_association: "CONTRIBUTOR", user: { login: "contributor" }, labels: [], pull_request: null }));
+}
+if (args.includes("-i")) {
+  const next = end < ${total}
+    ? "Link: <https://api.github.com/repositories/1/issues?state=open&sort=created&direction=asc&per_page=100&page=" + (page + 1) + "&after=" + end + '>; rel="next"\\n'
+    : "";
+  process.stdout.write("HTTP/2.0 200 OK\\nContent-Type: application/json\\n" + next + "\\n");
+}
+process.stdout.write(lines.join("\\n"));
+`;
+  const retryAttempts = process.env.CLAWSWEEPER_GH_RETRY_ATTEMPTS;
+  process.env.CLAWSWEEPER_GH_RETRY_ATTEMPTS = "1";
+  try {
+    let stdout = "";
+    withMockGh(root, ghMock, () => {
+      stdout = execFileSync(
+        process.execPath,
+        [
+          "dist/clawsweeper.js",
+          "reconcile",
+          "--target-repo",
+          "openclaw/openclaw",
+          "--items-dir",
+          itemsDir,
+          "--closed-dir",
+          closedDir,
+          "--plans-dir",
+          plansDir,
+          "--decision-packets-dir",
+          packetsDir,
+          "--skip-closed-at",
+        ],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+      );
+    });
+    const result = JSON.parse(stdout);
+    assert.equal(result.movedToClosed, 1);
+    assert.equal(existsSync(join(itemsDir, `${total}.md`)), true);
+    assert.equal(existsSync(join(closedDir, "20000.md")), true);
+  } finally {
+    if (retryAttempts === undefined) delete process.env.CLAWSWEEPER_GH_RETRY_ATTEMPTS;
+    else process.env.CLAWSWEEPER_GH_RETRY_ATTEMPTS = retryAttempts;
     rmSync(root, { recursive: true, force: true });
   }
 });

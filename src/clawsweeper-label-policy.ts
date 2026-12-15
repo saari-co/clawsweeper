@@ -12,7 +12,10 @@ import {
   reportRealBehaviorProofPolicy,
   type RealBehaviorProofPolicy,
 } from "./clawsweeper-proof-policy.js";
-import { pullRequestReviewReadinessFromReport } from "./clawsweeper-report-comment-helpers.js";
+import {
+  beforeMergeItemNeedsAuthor,
+  pullRequestReviewReadinessFromReport,
+} from "./clawsweeper-report-comment-helpers.js";
 import { reportReviewDecision } from "./report-review-decision.js";
 import { isAutomationReportAuthor } from "./clawsweeper-item-policy.js";
 import type {
@@ -94,7 +97,7 @@ export function prStatusLabelKind(options: {
 }): PrStatusLabelKind | null {
   const unresolvedWork =
     options.proofPolicy.needsContributorAction ||
-    options.beforeMergeItems.some((item) => item.state === "needs-changes") ||
+    options.beforeMergeItems.some(beforeMergeItemNeedsAuthor) ||
     securityReviewNeedsContributorWork(options);
   if (options.hasRepairLoopPauseLabel) return null;
   if (options.hasRecentReReviewRequest) return "re_review_loop";
@@ -211,9 +214,13 @@ export function prStatusLabelKindFromReport(
   if (frontMatterValue(markdown, "type") !== "pull_request") return null;
   const decision = reportReviewDecision(markdown);
   const readiness = pullRequestReviewReadinessFromReport(markdown);
+  const proof = reportRealBehaviorProofPolicy(markdown);
   return prStatusLabelKind({
     reviewFailed: frontMatterValue(markdown, "review_status") === "failed",
-    proofPolicy: reportRealBehaviorProofPolicy(markdown),
+    proofPolicy: {
+      blocksMerge: proof.proofBlocksMerge,
+      needsContributorAction: proof.needsContributorAction,
+    },
     beforeMergeItems: readiness.items,
     maintainerDecisionPending: readiness.maintainerDecisionPending,
     securityReview: decision.securityReview,

@@ -1,4 +1,8 @@
 import {
+  isScheduledReadOnlyDecision,
+  hasScheduledSecurityHold,
+} from "./scheduled-advisory-policy.js";
+import {
   clearInPlaceReviewStartStatus,
   trailingHtmlComments,
   REVIEW_STARTED_STATUS,
@@ -274,6 +278,19 @@ export function upsertReviewComment(
     return `${REVIEW_STARTED_STATUS}\n\n${clean.slice(0, index)}${inPlaceMarker}\n\n${clean.slice(index)}`;
   };
   const markedBody = retainLease(markedReviewCommentBody(number, body));
+  if (
+    process.env.EXACT_REVIEW_DECISION &&
+    isScheduledReadOnlyDecision(JSON.parse(process.env.EXACT_REVIEW_DECISION))
+  ) {
+    const head = body.match(/<!--\s*clawsweeper-review-version\b[^>]*\bsha=([0-9a-f]{40})\b/)?.[1];
+    const original = commentBody(existing) ?? "";
+    const cleared = clearInPlaceReviewStartStatus(original, number);
+    const losslessLeaseCleanup = original !== cleared && markedBody === cleared;
+    if (!losslessLeaseCleanup && hasScheduledSecurityHold([existing], number, head)) {
+      throw new Error("scheduled read-only review cannot replace a security review hold");
+    }
+  }
+
   const bodyBytes = Buffer.byteLength(markedBody, "utf8");
   const oversized = bodyBytes > DURABLE_REVIEW_COMMENT_MAX_BYTES;
   if (oversized && options.suppressAutomationMarkers) {
@@ -457,29 +474,33 @@ function closeAppliedCoverageProofLine(markdown: string): string | null {
     .trim();
 }
 
+export interface CloseAppliedCommentResult {
+  reason: string;
+  ownedWriteUpdatedAt?: string;
+}
+
 export function ensureCloseAppliedComment(options: {
   number: number;
   closeReason: CloseReason;
   markdown: string;
   itemUrl: string;
   dryRun: boolean;
-}): string {
+}): CloseAppliedCommentResult {
   const marker = closeAppliedCommentMarker(options.number);
   const body = renderCloseAppliedComment(options);
   const existing = issueCommentWithMarker(options.number, marker, body);
   if (existing?.body === body) {
-    return "matching ClawSweeper close-applied comment already exists";
+    return { reason: "matching ClawSweeper close-applied comment already exists" };
   }
-  if (options.dryRun) return "dry-run: would post close-applied comment";
+  if (options.dryRun) return { reason: "dry-run: would post close-applied comment" };
   const payload = writeCommentPayload(options.number, body);
   const existingId = commentId(existing);
-  const updateExisting = existingId !== null && canPatchReviewComment(existing);
-  ghObservedMutationCommand({
-    identity: `close_applied_comment:${options.number}:${sha256(body)}`,
-    args: updateExisting
+  const patchTargetId = existingId !== null && canPatchReviewComment(existing) ? existingId : null;
+  const args =
+    patchTargetId !== null
       ? [
           "api",
-          `repos/${targetRepo()}/issues/comments/${existingId}`,
+          `repos/${targetRepo()}/issues/comments/${patchTargetId}`,
           "--method",
           "PATCH",
           "--input",
@@ -492,9 +513,25 @@ export function ensureCloseAppliedComment(options: {
           "POST",
           "--input",
           payload,
-        ],
+        ];
+  const response = ghObservedMutationCommand({
+    identity: `close_applied_comment:${options.number}:${sha256(body)}`,
+    args,
     knownNoMutation: (error) =>
       isGitHubRequiresAuthenticationError(error) || isLockedConversationCommentError(error),
   });
-  return updateExisting ? "updated close-applied comment" : "posted close-applied comment";
+  const written = reviewCommentFromMutationResponse(response, args);
+  // The item can reflect this write later than the comment response. Keep only
+  // a verified owned write so the final freshness gate can recognize that lag.
+  const ownedWriteUpdatedAt =
+    isReviewPublicationReceipt(written, body, patchTargetId ?? undefined) &&
+    typeof written.updated_at === "string" &&
+    parseIsoMs(written.updated_at) !== null
+      ? written.updated_at
+      : undefined;
+  return {
+    reason:
+      patchTargetId !== null ? "updated close-applied comment" : "posted close-applied comment",
+    ...(ownedWriteUpdatedAt ? { ownedWriteUpdatedAt } : {}),
+  };
 }

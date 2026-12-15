@@ -16,7 +16,14 @@ import {
   withMutationReceiptRunner,
 } from "./clawsweeper-github-execution.js";
 import { withGitHubRun } from "./clawsweeper-github-runtime.js";
-import { ghJson } from "./repair/github-cli.js";
+import { ghJson, ghPaged } from "./repair/github-cli.js";
+import { CLAWSWEEPER_APP_BOT_LOGINS } from "./clawsweeper-bot-identity.js";
+import {
+  IMPACT_LABEL_NAMES,
+  ISSUE_ADVISORY_LABEL_NAMES,
+  MATURITY_LABEL_NAMES,
+  PRIORITY_LABEL_NAMES,
+} from "./clawsweeper-policy.js";
 import { repoRoot } from "./repair/paths.js";
 import { exactReviewQueueAuthorityFence } from "./repair/update-command-status.js";
 import {
@@ -30,7 +37,10 @@ import {
 } from "./intake-triage-contract.js";
 import { runResponsesIntake, type IntakeApiOptions } from "./intake-triage-api.js";
 import { runDecisionsIntake } from "./intake-triage-decisions.js";
-import { isRecord } from "./value-coerce.js";
+import { isRecord, login } from "./value-coerce.js";
+import { reviewCommentMarker } from "./clawsweeper-review-comment-identity.js";
+import { parseReviewHistory } from "./review-history.js";
+import { isClawSweeperComment } from "./clawsweeper-review-comments.js";
 
 export interface IntakeSnapshot extends IntakePacket {
   state: string;
@@ -52,6 +62,7 @@ export interface IntakeWorkflowOptions {
   gh?: LabelGh;
   infer?: (options: IntakeApiOptions) => Promise<IntakeResult>;
   admissionUnchanged?: (value: boolean) => void;
+  readComments?: () => unknown[];
 }
 class IntakeGuardError extends Error {
   constructor() {
@@ -118,12 +129,11 @@ function snapshotIdentity(snapshot: IntakeSnapshot): string {
 export async function runIntakeWorkflow(
   options: IntakeWorkflowOptions,
 ): Promise<{ outcome: string; labels: string[] }> {
-  // Bypass the old admission handoff before any possible item write. The next
-  // review must hydrate post-intake labels and timestamps, including uncertain writes.
   const model = options.model?.trim() || INTAKE_DEFAULT_MODEL;
-  const disabled = !options.apiKey.trim() || model === "off";
-  options.admissionUnchanged?.(disabled);
-  if (disabled) return { outcome: "disabled", labels: [] };
+  if (!options.apiKey.trim() || model === "off") {
+    options.admissionUnchanged?.(true);
+    return { outcome: "disabled", labels: [] };
+  }
   return withGitHubRun(async () => {
     const env = process.env;
     const root = options.root ?? repoRoot();
@@ -144,6 +154,62 @@ export async function runIntakeWorkflow(
       (snapshot.kind === "pull_request" && snapshot.headSha !== env.EXACT_REVIEW_SOURCE_HEAD_SHA)
     )
       throw new IntakeGuardError();
+    // Preliminary labels mean "full source review pending". Once a review is published,
+    // the publisher removes them, and re-adding one on every re-review moved the item
+    // after each review: openclaw#196836 was labeled and unlabeled 48 times, each removal
+    // arriving as an organic `unlabeled` event that reset the source-drift loop breaker.
+    const comments =
+      options.readComments?.() ??
+      ghJson<unknown[][]>(
+        [
+          "api",
+          `repos/${options.repository}/issues/${options.number}/comments?per_page=100`,
+          "--paginate",
+          "--slurp",
+        ],
+        { timeoutMs: 10_000 },
+      ).flat();
+    // Issue review can publish its classification before its durable comment appears.
+    const finalIssueLabels =
+      snapshot.kind === "issue"
+        ? snapshot.labels.filter(
+            (name) =>
+              PRIORITY_LABEL_NAMES.has(name) ||
+              IMPACT_LABEL_NAMES.has(name) ||
+              MATURITY_LABEL_NAMES.has(name) ||
+              (name.startsWith("issue-rating:") &&
+                ISSUE_ADVISORY_LABEL_NAMES.has(name.toLowerCase())),
+          )
+        : [];
+    if (
+      comments.some(
+        (comment) =>
+          isClawSweeperComment(comment) &&
+          isRecord(comment) &&
+          typeof comment.body === "string" &&
+          (comment.body.includes("<!-- clawsweeper-review-version ") ||
+            (comment.body.includes(reviewCommentMarker(snapshot.number)) &&
+              parseReviewHistory(comment.body).totalCompletedCycles > 0)),
+      ) ||
+      (finalIssueLabels.length > 0 &&
+        ghPaged<unknown>(`repos/${options.repository}/issues/${snapshot.number}/events`, {
+          timeoutMs: 10_000,
+        }).some(
+          (event) =>
+            isRecord(event) &&
+            event.event === "labeled" &&
+            CLAWSWEEPER_APP_BOT_LOGINS.has(login(event.actor) ?? "") &&
+            isRecord(event.label) &&
+            typeof event.label.name === "string" &&
+            finalIssueLabels.includes(event.label.name),
+        ))
+    ) {
+      options.admissionUnchanged?.(true);
+      return { outcome: "already_reviewed", labels: [] };
+    }
+    // Bypass the old admission handoff before any possible item write. The next
+    // review must hydrate post-intake labels and timestamps, including uncertain writes.
+    options.admissionUnchanged?.(false);
     const request = intakeRequest(snapshot);
     const subject = {
       repository: options.repository,
@@ -223,7 +289,7 @@ export async function runIntakeWorkflow(
       throw new IntakeGuardError();
     if (result.outcome !== "classified") return { outcome: result.outcome, labels: [] };
     if (!parseIntakeAnswers(result.answers)) throw new IntakeGuardError();
-    const wanted = intakeLabels(result);
+    const wanted = intakeLabels(result, snapshot.kind);
     let held = false;
     const assertCurrent = () => {
       if (!fence("status")) throw new IntakeGuardError();

@@ -8,24 +8,41 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parse } from "yaml";
 import { MAX_MEDIA_PROOF_TIMEOUT_MS } from "../../src/media-proof-budget.ts";
+import { mockCommandBinEnv } from "../../test/mock-command-bin-env.ts";
 
 const output = resolve(process.argv[2] || ".artifacts/review-reservation");
 mkdirSync(output, { recursive: true });
 const root = mkdtempSync(join(tmpdir(), "review-reservation-"));
+// The focused test opts out of real retry waits: a `sleep` shim on PATH records
+// each requested delay instead. The standalone e2e keeps real waits.
+const noWait = process.argv.includes("--fixture-no-wait");
+const shimDir = join(root, "no-wait-bin");
+if (noWait) {
+  mkdirSync(shimDir);
+  writeFileSync(join(shimDir, "sleep"), '#!/bin/sh\necho "$1" >> "$RESERVATION_SLEEP_LOG"\n', {
+    mode: 0o755,
+  });
+}
 const repo = "openclaw/reservation-fixture";
 const number = 357;
 const head = "a".repeat(40);
+// Golden revision of the fixture's issue and its human comment, excluding the bot lease.
+const issueRevision = "0baba6b2acbc281654c5a537f3e07a608b57d65976e4eedf0d47bd23d43600a5";
 const workflow = parse(readFileSync(".github/workflows/sweep.yml", "utf8"));
 const steps = Object.values(workflow.jobs).flatMap((job) => job.steps || []);
 const reservation = steps.find((step) => step.name === "Reserve exact review lease").run;
 const sources = [
   "src/clawsweeper-review-comment-leases.ts",
   "src/clawsweeper-command-operations.ts",
+  "src/clawsweeper-report-actions.ts",
+  "src/clawsweeper-runtime.ts",
+  "src/clawsweeper-source-revision.ts",
   "src/clawsweeper-review-comment-state.ts",
   "src/review-comment-markers.ts",
   "src/clawsweeper-review-lease.ts",
   ".github/workflows/sweep.yml",
   "scripts/e2e/review-reservation.mjs",
+  "test/mock-command-bin-env.ts",
 ];
 const sourceHashes = Object.fromEntries(
   sources.map((path) => [path, createHash("sha256").update(readFileSync(path)).digest("hex")]),
@@ -54,6 +71,9 @@ const rawProxy = join(root, "raw-fixture.cjs");
 writeFileSync(
   rawProxy,
   `
+if (process.platform !== "win32" && process.env.NODE_V8_COVERAGE) {
+  throw new Error("synthetic reservation curl inherited coverage");
+}
 const args = process.argv.slice(2);
 const url = new URL(args[args.indexOf("--url") + 1]);
 fetch(process.env.RESERVATION_FIXTURE_URL + url.pathname + url.search).then(async response => {
@@ -148,6 +168,61 @@ const cases = process.argv.includes("--quiet")
       },
       { name: "service-unavailable", codes: [503], result: "failure", posts: 0, deletes: 0 },
       ...quietCases,
+      {
+        name: "cluster-service-issue",
+        service: true,
+        issue: true,
+        codes: [200],
+        result: "posted",
+        posts: 1,
+        deletes: 0,
+      },
+      {
+        name: "cluster-service-issue-body-drift",
+        service: true,
+        issue: true,
+        issueDrift: "body",
+        codes: [200],
+        result: "superseded",
+        posts: 1,
+        deletes: 1,
+      },
+      {
+        name: "cluster-service-issue-comment-drift",
+        service: true,
+        issue: true,
+        issueDrift: "comment",
+        codes: [200],
+        result: "superseded",
+        posts: 1,
+        deletes: 1,
+      },
+      {
+        name: "cluster-service-issue-queue-superseded",
+        service: true,
+        issue: true,
+        codes: [200, 409],
+        result: "superseded",
+        posts: 1,
+        deletes: 1,
+      },
+      {
+        name: "cluster-service-pr",
+        service: true,
+        codes: [200],
+        result: "posted",
+        posts: 1,
+        deletes: 0,
+      },
+      {
+        name: "cluster-service-pr-head-drift",
+        service: true,
+        drift: true,
+        codes: [200],
+        result: "superseded",
+        posts: 1,
+        deletes: 1,
+      },
     ];
 const results = [];
 try {
@@ -157,6 +232,26 @@ try {
     let checks = 0;
     let currentHead = head;
     let nextId = 1000;
+    const issue = {
+      number,
+      title: "Synthetic reservation proof",
+      body: "Synthetic issue body",
+      state: "open",
+      locked: false,
+      html_url: `https://github.com/${repo}/${scenario.issue ? "issues" : "pull"}/${number}`,
+      user: { login: "fixture-author" },
+      labels: [],
+      ...(scenario.issue ? {} : { pull_request: {} }),
+      created_at: "2026-09-21T00:00:00Z",
+      updated_at: "2026-09-21T00:00:00Z",
+    };
+    if (scenario.issue)
+      comments.push({
+        id: 43,
+        user: { login: "fixture-author" },
+        body: "Synthetic human comment",
+        updated_at: "2026-09-21T00:00:00Z",
+      });
     const durableBody = `Codex review: synthetic prior review.\n\nPrior findings remain readable.\n\n<!-- clawsweeper-review-version item=${number} reviewed_at=2026-09-21T00:00:00Z sha=${head} source_revision=${"c".repeat(64)} lease_owner=previous-owner lease_comment_id=900 v=1 -->\n\n<!-- clawsweeper-review item=${number} -->`;
     if (scenario.durable)
       comments.push({ id: 42, user: { login: "clawsweeper[bot]" }, body: durableBody });
@@ -178,7 +273,7 @@ try {
         response.end(JSON.stringify(value));
       };
       if (path === "/internal/exact-review/heartbeat") {
-        assert.equal(JSON.parse(body).source_head_sha, head);
+        assert.equal(JSON.parse(body).source_head_sha, scenario.issue ? undefined : head);
         const code = scenario.codes[Math.min(checks++, scenario.codes.length - 1)];
         return send(
           code,
@@ -187,19 +282,7 @@ try {
             : { error: code === 409 ? "lease_not_active" : "fixture_unavailable" },
         );
       }
-      if (path === `/repos/${repo}/issues/${number}`)
-        return send(200, {
-          number,
-          title: "Synthetic reservation proof",
-          state: "open",
-          locked: false,
-          html_url: `https://github.com/${repo}/pull/${number}`,
-          user: { login: "fixture-author" },
-          labels: [],
-          pull_request: {},
-          created_at: "2026-09-21T00:00:00Z",
-          updated_at: "2026-09-21T00:00:00Z",
-        });
+      if (path === `/repos/${repo}/issues/${number}`) return send(200, issue);
       if (path === `/repos/${repo}/pulls/${number}`)
         return send(200, { head: { sha: currentHead } });
       if (path === `/repos/${repo}/issues/${number}/comments`) {
@@ -213,6 +296,8 @@ try {
         event.commentId = comment.id;
         comments.push(comment);
         if (scenario.drift) currentHead = "b".repeat(40);
+        if (scenario.issueDrift === "body") issue.body = "Changed synthetic issue body";
+        if (scenario.issueDrift === "comment") comments[0].body = "Changed synthetic human comment";
         return send(201, comment);
       }
       if (request.method === "DELETE" && path.startsWith(`/repos/${repo}/issues/comments/`)) {
@@ -239,17 +324,26 @@ try {
     const githubOutput = join(root, `${scenario.name}.output`);
     writeFileSync(githubOutput, "");
     try {
+      const sleepLog = join(root, `${scenario.name}.sleeps`);
+      writeFileSync(sleepLog, "");
       const childEnv = {
-        PATH: process.env.PATH,
+        PATH: noWait ? `${shimDir}:${process.env.PATH}` : process.env.PATH,
+        RESERVATION_SLEEP_LOG: sleepLog,
         HOME: root,
         ...(process.env.COREPACK_HOME ? { COREPACK_HOME: process.env.COREPACK_HOME } : {}),
         GH_BIN: "/usr/bin/env",
         GH_BIN_ARGS: JSON.stringify(["-u", "NODE_V8_COVERAGE", process.execPath, proxy]),
         ...(process.env.NODE_V8_COVERAGE ? { NODE_V8_COVERAGE: process.env.NODE_V8_COVERAGE } : {}),
         GH_TOKEN: "synthetic-fixture-no-live-access",
-        CURL_BIN: process.execPath,
-        CURL_BIN_ARGS: JSON.stringify([rawProxy]),
+        ...mockCommandBinEnv("curl", rawProxy),
         RESERVATION_FIXTURE_URL: url,
+        ...(scenario.service
+          ? {
+              CLAWSWEEPER_GITCRAWL_ENDPOINT: url,
+              CLAWSWEEPER_GITCRAWL_ARCHIVE: "fixture",
+              CLAWSWEEPER_GITCRAWL_READER_TOKEN: "synthetic-cluster-reader",
+            }
+          : {}),
         TARGET_REPO: repo,
         ITEM_NUMBER: String(number),
         CODEX_TIMEOUT_MS: "1000",
@@ -263,7 +357,7 @@ try {
         EXACT_REVIEW_LEASE_ID: "fixture-lease",
         EXACT_REVIEW_LEASE_REVISION: "3",
         EXACT_REVIEW_CLAIM_GENERATION: "1",
-        EXACT_REVIEW_SOURCE_HEAD_SHA: head,
+        EXACT_REVIEW_SOURCE_HEAD_SHA: scenario.issue ? "" : head,
         EXACT_REVIEW_DECISION: JSON.stringify({
           sourceAction: scenario.background
             ? "scheduled_normal_backfill"
@@ -288,6 +382,17 @@ try {
         child.on("error", reject);
         child.on("close", resolveExit);
       }).finally(() => clearTimeout(timer));
+      // Each retry still asks for the workflow's backoff: 2n + 0..3 seconds.
+      const retryDelays = noWait
+        ? readFileSync(sleepLog, "utf8").split("\n").filter(Boolean).map(Number)
+        : null;
+      for (const [index, delay] of (retryDelays ?? []).entries()) {
+        const attempt = index + 1;
+        assert.ok(
+          delay >= 2 * attempt && delay <= 2 * attempt + 3,
+          `${scenario.name}: retry ${attempt} requested ${delay}s`,
+        );
+      }
       const outputs = Object.fromEntries(
         readFileSync(githubOutput, "utf8")
           .trim()
@@ -349,10 +454,42 @@ try {
         comments.length,
         scenario.otherOwner
           ? 1
-          : Number(Boolean(scenario.durable)) + scenario.posts - scenario.deletes,
+          : Number(Boolean(scenario.durable)) +
+              Number(Boolean(scenario.issue)) +
+              scenario.posts -
+              scenario.deletes,
         scenario.name,
       );
-      if (scenario.name === "service-unavailable") assert.equal(checks, 5);
+      if (scenario.service) {
+        assert.equal(
+          trace.some((event) => event.path.startsWith("/v1/apps/")),
+          false,
+          "reservation must not hydrate cluster context",
+        );
+        assert.deepEqual(
+          deletes.map((event) => event.commentId),
+          posts.slice(0, scenario.deletes).map((event) => event.commentId),
+          "supersession cleans up only this reservation's lease",
+        );
+        if (scenario.issue) {
+          assert.equal(comments[0].id, 43, "the human comment survives owned cleanup");
+          assert.equal(
+            trace.some((event) => event.path.includes("/pulls/")),
+            false,
+          );
+        }
+        if (outputs.status === "posted") {
+          const result = JSON.parse(
+            stdout.split("\n").find((line) => line.startsWith('{"status":')),
+          );
+          if (scenario.issue) assert.equal(result.headSha, issueRevision);
+          else assert.equal(result.headSha, head, "PR reservations retain the live GitHub head");
+        }
+      }
+      if (scenario.name === "service-unavailable") {
+        assert.equal(checks, 5);
+        if (retryDelays) assert.equal(retryDelays.length, 4, "the shim recorded every retry wait");
+      }
       if (scenario.name === "superseded-before-post") assert.equal(checks, 1);
       if (outputs.status === "posted")
         assert.equal(
@@ -369,6 +506,7 @@ try {
         deletes: deletes.length,
         patches: patches.length,
         remaining: comments.length,
+        ...(retryDelays ? { retryDelays } : {}),
         trace,
       };
       results.push(result);

@@ -1,3 +1,4 @@
+import { assertChildExited } from "../helpers/assert-child-exited.ts";
 import {
   installCoverageFailure,
   COVERAGE_FAILURE_PRIVATE_MARKER,
@@ -487,7 +488,8 @@ for (const [stage, kind] of [
         assert.equal(f.publicCoverageReads.length, 1);
         assert.equal(fault.countQueries, 1);
         assert.equal(fault.identityQueries, stage === "page" ? 1 : 0);
-        assert.equal(fault.requests.length, stage === "count" ? 0 : stage === "page" ? 2 : 1);
+        // A page outage also rejects the ACK observation and the best-effort lease release.
+        assert.equal(fault.requests.length, stage === "count" ? 0 : stage === "page" ? 3 : 1);
         assert.ok(!out.includes(COVERAGE_FAILURE_PRIVATE_MARKER));
         assert.ok(!lastDiagnostics.includes(COVERAGE_FAILURE_PRIVATE_MARKER));
         assert.ok(
@@ -712,9 +714,8 @@ for (const stage of ["count", "start", "next", "page"] as const)
             },
           },
         );
+        assertChildExited(result);
         assert.equal(result.status, 1);
-        assert.equal(result.signal, null);
-        assert.equal(result.error, undefined);
         assert.match(result.stdout, /## Weekly review coverage/);
         assert.ok(result.stdout.includes("collection/publication unavailable"));
         assert.match(result.stderr, /coverage_command_failed/);
@@ -895,9 +896,8 @@ for (const thrown of ["Error", "undefined", "object"] as const)
             },
           },
         );
+        assertChildExited(result);
         assert.equal(result.status, 1);
-        assert.equal(result.signal, null);
-        assert.equal(result.error, undefined);
         assert.match(result.stdout, /## Weekly review coverage/);
         assert.ok(result.stdout.includes("collection/publication unavailable"));
         assert.match(result.stderr, /coverage_command_failed/);

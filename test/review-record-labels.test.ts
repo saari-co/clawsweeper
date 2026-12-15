@@ -86,11 +86,26 @@ test("PR review comment label details come from the review record", () => {
   const report = pullRequestReport();
   assert.throws(() => renderReviewCommentFromReport(report, "none"), ReviewRecordFormatError);
 
-  const typed = withReviewRecord(report, recordedPullRequestDecision);
+  const typed = withReviewRecord(report, {
+    ...recordedPullRequestDecision,
+    mergeRiskLabels: ["merge-risk: 🚨 compatibility"],
+    labelJustifications: [
+      ...recordedPullRequestDecision.labelJustifications,
+      { label: "merge-risk: 🚨 compatibility", reason: "The review record selects compatibility." },
+    ],
+  });
   const labelDetails = detailsBody(renderReviewCommentFromReport(typed, "none"), "Label changes");
-  assert.match(labelDetails, /- add `P2`: The review record selects P2\./);
-  assert.match(labelDetails, /- `P2`: The review record selects P2\./);
-  assert.doesNotMatch(labelDetails, /`P1`|impact:message-loss/);
+  assert.ok(
+    labelDetails.includes(
+      "- add `merge-risk: 🚨 compatibility`: The review record selects compatibility.",
+    ),
+  );
+  assert.ok(
+    labelDetails.includes(
+      "- `merge-risk: 🚨 compatibility`: The review record selects compatibility.",
+    ),
+  );
+  assert.doesNotMatch(labelDetails, /`P1`|`P2`|impact:message-loss/);
 });
 
 test("a review record that does not read stops the review comment", () => {
@@ -267,6 +282,37 @@ test("typed findings, product and security block the same readiness used by labe
   assert.match(comment, /Typed finding/);
   assert.match(comment, /Typed security blocker/);
   assert.match(comment, /Typed product blocker/);
+});
+
+test("P3 findings stay visible but never block readiness", () => {
+  const finding = {
+    title: "Advisory finding",
+    body: "A low-impact defect worth fixing later.",
+    priority: 3 as const,
+    confidenceScore: 0.9,
+    file: "src/example.ts",
+    lineStart: 1,
+    lineEnd: 1,
+  };
+  const report = pullRequestReport().replace(
+    "author_association: CONTRIBUTOR",
+    "author_association: CONTRIBUTOR\npull_head_sha: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  );
+  const typed = withReviewRecord(report, {
+    ...readyDecision,
+    overallCorrectness: "patch is incorrect",
+    workCandidate: "queue_fix_pr",
+    reviewFindings: [finding],
+  });
+  assert.equal(pullRequestReviewReadinessFromReport(typed).state, "ready");
+  assert.match(renderReviewCommentFromReport(typed, "none"), /Advisory finding/);
+  const blocking = withReviewRecord(report, {
+    ...readyDecision,
+    overallCorrectness: "patch is incorrect",
+    workCandidate: "queue_fix_pr",
+    reviewFindings: [{ ...finding, priority: 2 as const }],
+  });
+  assert.equal(pullRequestReviewReadinessFromReport(blocking).state, "needs-changes");
 });
 
 test("host proof rules retain overrides, author exemptions, empty summaries and authority markers", () => {

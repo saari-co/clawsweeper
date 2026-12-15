@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -73,6 +74,8 @@ function valueFor(name: string): string {
     EXACT_REVIEW_ITEM_KEY: "openclaw/openclaw#42",
     TERMINAL_FINALIZATION_ITEM_KEY: "openclaw/openclaw#42",
     SUPERSEDES_IN_PROGRESS: "false",
+    OLD_REVISION: "a".repeat(40),
+    NEW_REVISION: "b".repeat(40),
     CRABBOX_ID: "fixture",
     CRABBOX_KEEP_ALIVE_MINUTES: "0",
     STEPS_TARGET_OUTPUTS_CODEX_TIMEOUT_MS: "120000",
@@ -208,6 +211,7 @@ function fixture(root: string, temporary: string) {
   for (const dir of [
     "bin",
     "scripts",
+    "changelog.d",
     "target/extensions/codex",
     "action",
     "first/bin",
@@ -426,9 +430,13 @@ case "$1" in
   dist/clawsweeper.js)
     if [ "$2" = assist-target ]; then exec "$REAL_NODE" "$SOURCE_ROOT/$1" "\${@:2}"; fi
     case "$2" in assist-generate|assist-validate|assist-publish|expire-review-lease) exit 0 ;; *) echo "Unexpected CLI invocation: $*" >&2; exit 97 ;; esac ;;
+  dist/repair/exact-review-bundle-cli.js)
+    [ "$#" -eq 2 ] && [ "$2" = public-recovery ] || exit 97
+    [ "$FIXTURE_RECOVERY_CHECK_FAIL" != true ] || exit 1
+    echo false ;;
   dist/repair/exact-review-queue-request.js) shift; exec "$REAL_NODE" "$RUNNER_TEMP/exact-review-queue-request.mts" "$@" ;;
   "$RUNNER_TEMP/"*.mts|"$FIXTURE_ROOT/action/validate-pin.mjs"|src/repair/exact-review-queue-response.ts|src/repair/exact-review-queue-context.ts|src/workflow-bot-comments.ts) exec "$REAL_NODE" "$@" ;;
-  "$FIXTURE_ROOT/action/validate-install.mjs"|"$FIXTURE_ROOT/action/configure-api-context.mjs"|dist/intake-triage-workflow.js|dist/github-egress-observer-cli.js|dist/review-placeholder-recovery.js|dist/repair/state-repo-size.js|dist/repair/manual-review-enqueue.js) exit 0 ;;
+  "$FIXTURE_ROOT/action/validate-install.mjs"|"$FIXTURE_ROOT/action/configure-api-context.mjs"|dist/intake-triage-workflow.js|dist/pr-classification-workflow.js|dist/github-egress-observer-cli.js|dist/review-placeholder-recovery.js|dist/repair/release-terminal-review-leases.js|dist/repair/confirm-terminal-item-closed.js|dist/repair/state-repo-size.js|dist/repair/manual-review-enqueue.js) exit 0 ;;
   .github/actions/setup-review-tools/archive-cache.mjs) exec "$REAL_NODE" "$@" ;;
   scripts/build-data.ts|scripts/dashboard-corpus.ts|scripts/prepare-exact-review-batch.mjs|scripts/exact-review-dead-letter-operator.mjs|scripts/stuck-queued-run-remediation.mjs|scripts/queue-storage-census.mjs|scripts/canonical-record-verification.ts|scripts/review-usage-operator.mjs|scripts/publish-apply-observability.mjs|./scripts/prepare-worker-record-cache.ts|--max-old-space-size=12288) exit 0 ;;
   dist/repair/coverage-credential-probe.js)
@@ -553,7 +561,7 @@ test("workflow shell boundaries", { concurrency: 4 }, async (t) => {
   const checks: Promise<void>[] = [];
   for (const { file, job, step, variables } of rows) {
     const check = t.test(`${file}:${job}:${step.name ?? step.id}`, async () => {
-      const scratch = mkdtempSync(join(tmpdir(), "actions-output-"));
+      const scratch = realpathSync(mkdtempSync(join(tmpdir(), "actions-output-")));
       const root = join(scratch, "workspace");
       try {
         mkdirSync(root);
@@ -663,6 +671,12 @@ test("workflow shell boundaries", { concurrency: 4 }, async (t) => {
         }
         if (step.id === "target" && normalOutput.includes("target_branch=")) {
           assert.match(normalOutput, /^target_branch=release\/1\.2$/m);
+        }
+        if (step.id === "create-exact-review-bundle") {
+          assert.match(normalOutput, /^public_recovery=false$/m);
+          const failed = await run({ ...base, FIXTURE_RECOVERY_CHECK_FAIL: "true" });
+          assert.equal(failed.status, 1, failed.stderr);
+          assert.equal(readFileSync(base.GITHUB_OUTPUT, "utf8"), "");
         }
         if (step.name === "Export state configuration") {
           assert.ok(normalEnv.includes(`CLAWSWEEPER_STATE_DIR=${root}/state with spaces\n`));

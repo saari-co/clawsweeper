@@ -168,7 +168,6 @@ prepare_comment_sync_batch() {
   fi
   if [ -z "${item_numbers:-}" ] && [ "${sync_open_pr_batch:-false}" != "true" ]; then
     mkdir -p .artifacts
-    local batch_env
     batch_env="$(mktemp .artifacts/comment-sync-all.XXXXXX)"
     cursor_path="${cursor_path:-results/comment-sync-cursors/${target_slug}.json}"
     pnpm run --silent workflow -- comment-sync-batch \
@@ -180,8 +179,7 @@ prepare_comment_sync_batch() {
     next_cursor="$(awk -F= '$1 == "next_cursor" { print $2 }' "$batch_env")"
     sync_open_pr_batch=true
     sync_batch_size="$comment_sync_processed_limit"
-  fi
-  if [ -n "${item_numbers:-}" ]; then
+  elif [ -n "${item_numbers:-}" ]; then
     local requested_item_numbers="$item_numbers"
     item_numbers="$(jq -nr --arg selected "$item_numbers" '
       reduce (
@@ -249,6 +247,7 @@ complete_comment_sync_batch() {
       completed_csv="${completed_csv:+$completed_csv,}$selected_item"
     fi
   done
+  comment_sync_examined_items="$completed_csv"
   # Apply removes an interrupted current item before writing this trace, so
   # completed_csv is the terminal execution prefix. An empty prefix returns
   # below before any wrap-cycle state can be persisted.

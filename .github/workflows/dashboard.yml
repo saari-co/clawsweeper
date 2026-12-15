@@ -16,6 +16,7 @@ on:
     branches: [main]
     paths:
       - "dashboard/**"
+      - "src/maintainer-review-policy.ts"
       - "scripts/dashboard-refresh-ci.mjs"
       - "scripts/dashboard-smoke.mjs"
       - "package.json"
@@ -98,7 +99,7 @@ jobs:
           fi
 
       - name: Deploy Worker
-        run: npx wrangler@4.131.1 deploy --config "${STEPS_DASHBOARD_CONFIG_OUTPUTS_CONFIG}"
+        run: npx wrangler@4.157.0 deploy --config "${STEPS_DASHBOARD_CONFIG_OUTPUTS_CONFIG}"
         env:
           STEPS_DASHBOARD_CONFIG_OUTPUTS_CONFIG: ${{ steps.dashboard-config.outputs.config }}
 

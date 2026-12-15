@@ -2603,7 +2603,7 @@ test("durable all-item sync publishes guarded reviews without selecting terminal
   const stale = new Date(now - 8 * 24 * 60 * 60 * 1000).toISOString();
   try {
     writeCommentSyncRecord(root, 10, "issue", "kept_open");
-    writeCommentSyncRecord(root, 20, "pull_request", "kept_open", {
+    writeCommentSyncRecord(root, 20, "pull_request", "skipped_changed_since_review", {
       reviewCommentId: "9020",
       reviewCommentUrl: "https://github.com/openclaw/openclaw/pull/20#issuecomment-9020",
       reviewCommentHash: "a".repeat(64),
@@ -3092,6 +3092,37 @@ test("unverified checkouts and timestamp-less comments never monopolize urgent s
       second.item_numbers.split(",").some((number) => Number(number) > 2_000),
       false,
     );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("two pending pushes behind the cursor share a window without promoting a matching head", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "clawsweeper-workflow-"));
+  const targetRepo = "openclaw/openclaw",
+    cursorPath = path.join(root, "openclaw-openclaw.json");
+  try {
+    for (const number of [1, 2, 3, 11, 12, 13])
+      writeCommentSyncRecord(root, number, "pull_request", "kept_open", {
+        pullHeadSha: "a".repeat(40),
+        decision: "keep_open",
+        reviewCommentId: String(9000 + number),
+        reviewCommentUrl: "stored",
+        reviewCommentHash: "e".repeat(64),
+        reviewedAt: "2026-05-01T01:00:00Z",
+        reviewCommentSyncedAt: "2026-05-01T01:00:00Z",
+      });
+    writeCommentSyncCursor(cursorPath, 10, targetRepo);
+    const pushes = [2, 1, 3].map((number) => ({
+      number,
+      head: (number === 3 ? "a" : "b").repeat(40),
+      delivery: "push-" + number,
+    }));
+    const opts = { targetRepo, applyKind: "all", batchSize: 3, cursorPath };
+    const batch = withCwd(root, () => commentSyncBatchOutput(opts, pushes));
+    assert.equal(batch.item_numbers, "11,2,1");
+    assert.deepEqual(JSON.parse(batch.pending_pushes), pushes.slice(0, 2));
+    assert.equal(withCwd(root, () => commentSyncBatchOutput(opts, [])).item_numbers, "11,12,13");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

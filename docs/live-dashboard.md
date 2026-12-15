@@ -2,7 +2,7 @@
 
 - Status: active observer and operator reference
 - Owner: ClawSweeper maintainers and the designated Cloudflare operator
-- Source of truth: `dashboard/worker.ts`, `dashboard/exact-review-queue.ts`,
+- Source of truth: `dashboard/entry.ts`, `dashboard/worker.ts`, `dashboard/exact-review-queue.ts`,
   `dashboard/wrangler.toml`, dashboard tests, and deployed read-only endpoints
 - Last verified: `openclaw/clawsweeper@647503ec44b8e777dd172adf974a945367da0d19`
 - Update when: routes, public fields, queue projections, capacity, alerts,
@@ -43,6 +43,10 @@ remote transport replaces the original stack before the outer Worker sees it.
 These logs exclude error messages, SQL, private paths, and raw stacks.
 
 ## Deployment
+
+Wrangler loads `dashboard/entry.ts`, which exports only the Worker handler and
+bound Durable Object classes. Shared implementation and Node test helpers remain
+in `dashboard/worker.ts`; helper exports are not deployable Worker entry points.
 
 Cloudflare account:
 
@@ -283,7 +287,9 @@ Metric labels distinguish latest-record snapshots from event history. Items refr
 count each item once on its latest review date; re-review moves that date and does
 not preserve historical daily throughput. Maintainer-authored items describes the
 item author, not who performed a review. Activity deltas are neutral. Model time
-and creation-to-latest-review age show sample counts across the stored corpus;
+and creation-to-latest-review age show sample counts across the stored corpus
+(one sample per reviewed record, so the site build combines them without a
+per-repository size limit);
 neither measures first response or end-to-end service latency. Sweep run success
 shows its numerator, denominator and recorded days in the requested seven-day
 window; period comparison requires all seven days in both windows. Execution
@@ -417,6 +423,93 @@ or changing files, malformed usage, and files larger than 64 MiB produce null
 usage rather than a partial sum. Receiver compatibility does not change that
 collection behavior or begin sending nullable cache writes.
 
+### Offline per-attempt receipts
+
+Owner: ClawSweeper review maintainers. The owning sources are
+[`review-usage.ts`](../src/review-usage.ts),
+[`clawsweeper-review-ledger.ts`](../src/clawsweeper-review-ledger.ts), and
+[`review-usage-report.ts`](../src/review-usage-report.ts). Update this section
+when capture, terminal attributes, recovery validation, or artifact retention changes.
+
+After an agent process returns, the item terminal receives the same collected
+input/output totals used by the existing local usage handoff. Its existing
+operation ID, attempt ID, producer run/attempt, item identity and source revision
+provide the join; no second identifier or mutable-file lookup is needed.
+`work_kind: full-review` identifies review work; it does not prove a provider
+request started. Missing counters remain
+unavailable, not zero. Cache hits and failures before invocation carry no measured
+model usage. The strict collector and signed submission contract remain unchanged.
+The OpenClaw runner does not consume unrelated Codex rollout files.
+
+To inspect already-retained canonical shards after building the selected revision:
+
+```sh
+node dist/review-usage-report.js /path/to/extracted-artifact \
+  ledger/v1/events/YYYY/MM/DD/REPOSITORY/RUN/JOB.jsonl
+```
+
+Pass every numbered part of each selected producer shard set. The reader reuses
+the bounded canonical shard validator and performs no import, network request or
+write. Rows preserve their producer identities and distinguish measured usage,
+cached results and unavailable usage. Duplicate item terminals for one attempt
+are rejected instead of choosing a later record. The report covers only supplied
+shards; it does not establish artifact retention for every review.
+
+These receipts preserve input/output totals, not cache/reasoning subsets or actual
+billing. A `review.item` start is item processing, not the queue's charged committed
+start. Loaded admission configuration, offer/admission history, actor attribution
+and actual billing remain unavailable in this report. No numeric allowance,
+spending policy or new collection schedule follows from these records.
+
+#### Private canonical export
+
+The optional native operator CLI in
+[`review-usage-export.ts`](../src/review-usage-export.ts) retrieves one complete
+full-review producer transaction from the central service. It uses the existing
+signed R2 `list`, `stat`, and `chunk` operations. It needs an approved local
+binding for `CLAWSWEEPER_WEBHOOK_SECRET`; run it in a private operator context,
+with a new output directory whose parent is already canonical and trusted.
+Keep the export and its stdout private.
+
+```sh
+node dist/review-usage-export.js \
+  --run-id PRODUCER_RUN_ID --run-attempt PRODUCER_ATTEMPT \
+  --source-sha PRODUCER_COMMIT --date YYYY-MM-DD \
+  --output /canonical/private/new-export
+```
+
+Use the producing workflow's source commit and canonical UTC partition date.
+The reviewed PR head is a different identity. This CLI supports the central
+`sweep.yml` / `event-review-apply` full-review producer. Discovery is confined to
+one publisher/day and selects the first matching `review.*` producer for the
+requested run, attempt and source, excluding derived projection-failure producers.
+Its complete native identity is then pinned
+through reservation, completion, shard and event bindings. This is one producer
+transaction, not a snapshot of all workflow invocations or a reporting window.
+
+One shared budget covers at most 32 listing pages, 128 physical requests,
+8 MiB of metadata, 16 MiB of downloaded payload/bindings and 120 seconds.
+Canonical per-file, file-count and event limits also apply. Limits include
+error response bodies; there are no automatic retries or redirects. Discovery
+stops once the selected producer's reservation can supply its exact part set.
+
+The CLI requires server-verified object digests and the complete canonical
+import transaction. Markerless legacy shards, missing bindings, corruption,
+producer mismatches and exhausted budgets fail with an incomplete result and
+nonzero exit. An existing destination is preserved. A newly owned private
+stage becomes usable only after strict validation; failed stages are removed.
+On success the directory contains the native ledger transaction. Stdout contains
+`selection` (the native producer identity and shard paths) and `report` (the
+unchanged offline report described above). Selection remains explicit even when
+there are no item rows. Coverage and unavailable billing/configuration fields
+retain the same meaning.
+
+The controlled CLI driver and its limits are documented in
+[`proof/review-usage-export/README.md`](proof/review-usage-export/README.md).
+Credential qualification and any live export remain separate operator actions.
+
+### Receiver rollout and Analytics layout
+
 Roll out the shared validator, Worker writer, and updated queries before the
 separate producer change starts sending nullable cache writes. Qualify the
 deployed receiver with legacy, nullable, and missing-usage records and verify
@@ -441,7 +534,7 @@ Engine positions are one-based within each tuple:
 | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `index1`            | `target_repo`                                                                                                                                                                                         |
 | `blob1`–`blob8`     | `target_repo`, `item_kind`, `outcome`, `trigger_lane` (default empty), `service_tier` (default `standard`, including empty input), `reasoning_effort` (default empty), `run_id`, string `item_number` |
-| `double1`–`double8` | `input_tokens`, `cached_input_tokens`, `cache_write_input_tokens`, `output_tokens`, `reasoning_output_tokens`, `duration_ms`, `usage_present`, `core_usage_present` |
+| `double1`–`double8` | `input_tokens`, `cached_input_tokens`, `cache_write_input_tokens`, `output_tokens`, `reasoning_output_tokens`, `duration_ms`, `usage_present`, `core_usage_present`                                   |
 
 `double7` is 1 only when all five counters are known. `double8` is 1 when the
 four core counters are known, including when cache writes are unknown. Unknown
@@ -1029,12 +1122,15 @@ or `recover-fresh` these rows through the signed parked-review routes, and the
 periodic terminal check still removes closed or head-advanced targets. The lane
 breakdown counts them under `parked_reasons.source_drift_loop`.
 
-Review items parked as `locked_conversation`, `oversized_pull_request`, or
-`maintainer_request_required` are holds for deterministic no-ops, not failures.
+Review items parked as `locked_conversation`, `oversized_pull_request`,
+`maintainer_request_required`, or `security_review_hold` are holds for
+deterministic no-ops, not failures.
 A review run for an open but
 locked conversation completes without Codex, and a run for a PR above the size
 limit takes the metadata-only size path. Maintainer items without an explicit
-request or automation opt-in also skip review. None writes a completed review
+request or automation opt-in also skip review, and a scheduled read-only review
+skips an item that carries a current ClawSweeper security finding (for a PR, one
+not pinned to an older head). None writes a completed review
 the scheduled planners can see, so without the hold the same unchanged item is
 offered and claimed again every tick. The queue keeps the completed row parked instead,
 scheduled offers dedupe against it with that reason, and automatic recoveries
@@ -1043,11 +1139,29 @@ hold: an organic webhook event such as `unlocked` or `synchronize`, an explicit
 command, or a manual review. The periodic terminal check removes closed and
 head-advanced targets, and the parked-review reconciler recovers a row whose
 source identity changed (for example an unlock or a `size: accepted-large`
-label). Command reviews are never held; oversized PR holds also require a
-pinned head.
+label). Command reviews are never held; oversized PR holds and PR security
+holds also require a pinned head.
+
+A parked review is a hold, not running work. Dead-letter inventory reports a
+target whose fresh-recovery item is parked as `fresh_review_parked`: fresh
+recovery stays refused, but guarded cleanup of a closed target proceeds. A
+pending, dispatching or leased item, or a queued or parked publication for the
+target, still fences cleanup.
+
+A dead letter whose target is parked behind a hold that automatic recovery
+cannot pass would otherwise stay open forever, since fresh recovery would only
+reach the same hold. The queue alarm resolves those rows with a note naming the
+hold. `oversized_pull_request` and `source_incompatible` qualify only on the
+dead letter's own head, since a new head can review differently.
+`scanner_refused` and `maintainer_request_required` qualify at any head: only a
+fresh explicit request releases a scanner hold, and the maintainer hold depends
+on the author, not the head. Any other parked reason, a command-bearing dead
+letter, or a queued publication for the target keeps the row open.
 
 `review_runaway_health` is the companion alert for any self-feeding loop the
-breaker does not stop, such as a command continuation. The queue records each
+breaker does not stop. Command continuations requeued by their own direct
+lifecycle or held publication count toward the breaker and end with a terminal
+status at the limit. The queue records each
 newly claimed review run per item (publication and finalizer-only claims
 excluded) and reports `degraded` with reason `review_runaway` when any item
 claimed more than `EXACT_REVIEW_RUNAWAY_REVIEWS_PER_DAY` (production: 24)
@@ -1342,8 +1456,13 @@ While batching is enabled, stats classify a pending batchable row that claim and
 departure exclude as superseded, and that no active batch owns, as `parked` with
 the stats-only reason `stale_revision`. The durable row stays pending; retention,
 pruning, supersession, the 80-day artifact refresh, and claim fences are unchanged.
-The row leaves the queue only through a newer revision's fenced cleanup, the
-closed-target retirement runbook below, or that refresh. Publication health keeps the age-based
+The row leaves the queue through a newer revision's fenced cleanup, the
+closed-target retirement runbook below, or that refresh. A command row whose
+successor evidence is still unproven after 5 hours leaves on the next alarm. A
+`requeue` row is dropped because the requeued revision carries the command. A
+row with no terminal disposition records `requeue` when a newer queued
+publication of the target carries the same command marker and status comment,
+and otherwise `superseded`, whose status comment reports the superseded result. Publication health keeps the age-based
 severity these rows had as pending work: degraded `stale_revision_over_1h` and
 critical `stale_revision_over_6h`. Real dead letters keep `dead_letter_capacity`.
 Authenticated reconciliation samples report `successor_fence_state` only for
@@ -1578,7 +1697,11 @@ command/source revision retains its separate acknowledgement ownership.
 Losing hosted/public repository eligibility also leaves exhausted command
 obligations parked: it is neither a verified receipt nor a missing/locked
 comment skip, and does not authorize generic deletion or finalizer dispatch.
-An already-planned parked-command driver is deferred with its original fence
+The exception is a parked command row whose repository has been continuously
+non-hosted for 30 days (the window starts at the first non-hosted observation
+and a public observation clears it): it can never be acknowledged, so the
+alarm terminalizes it like other non-hosted target work, without a write token,
+and removes any acknowledgement driver planned for that producer revision. An already-planned parked-command driver is deferred with its original fence
 rather than superseded or discarded, so eligibility can recover safely. Such
 auxiliary drivers never replace their exhausted producer in the canonical
 queue projection; actual workflow activity remains a separate live overlay.
@@ -1599,7 +1722,6 @@ Attention lists from a complete corpus refresh sort by reviewer-assigned priorit
 flags, not verified unresolved work. Cached corpora built before priority collection
 retain newest-first ordering until the next corpus refresh; discarded older
 rows cannot be reconstructed by sorting the cache.
-
 
 ### Resumable observational coverage census (v2)
 
@@ -1697,6 +1819,22 @@ Limits are centralized in CENSUS in src/review-coverage-census.ts:
   drift also invalidates pending verification/promotion certificates atomically
   with the checkpoint revision; capacity becoming free or a stale ACK cannot
   publish evidence contradicted by that metadata.
+- Census checkpoint rejections keep the legacy HTTP 409
+  `coverage_checkpoint_rejected` code. The signed private control reply adds only
+  an allowlisted operation phase and closed error category; unknown exceptions
+  remain `unclassified`, never raw GitHub/SQL messages or stack traces. Producer
+  stderr records these closed fields and bounded query/accepted/failed counters,
+  including recovered accept failures and failures to record a failed read.
+  Query diagnostics distinguish subprocess/read, JSON decode, GraphQL errors,
+  and response-schema validation without logging responses, repository identities,
+  cursors, credentials, or headers. A failed-read checkpoint rejection retains the
+  original read failure as the primary cause. Control/transport throws retain their
+  original identity, constructor and message; private weak metadata supplies closed
+  operational output without mutating errors or breaking lost-ACK recovery.
+  Report failure cannot turn collection
+  into success. These diagnostics do not establish the cause of a production
+  failure or repair its census: current Unknown/fail-closed publication and
+  nonblocking scheduled fanout semantics are unchanged.
 - The explicit `coverage --publish-url` command keeps human-readable
   trailing-week Markdown on stdout independently of its one collection/publication
   attempt. A discovery/count/control publication failure still emits the bounded report,
@@ -1815,6 +1953,11 @@ Only POST is accepted on these exact external paths, without query parameters:
     /internal/review-coverage/census/next
     /internal/review-coverage/census/accept
     /internal/review-coverage/census/fail
+    /internal/review-coverage/census/release
+
+`release` ends the caller's own five-minute control lease when a producer run
+finishes or fails, so the next scheduled run does not fail with a lease
+conflict. It is a no-op for any other attempt.
 
 The signature input is the fixed domain followed by method, exact path and body:
 

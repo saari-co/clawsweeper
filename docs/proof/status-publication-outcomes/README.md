@@ -23,11 +23,11 @@ the Chromium build matching `playwright-core` available locally:
 node docs/proof/status-publication-outcomes/run-proof.mjs 49446cd30622e642efceb80e1c0347b2602a0117
 ```
 
-The runner archives the baseline, starts isolated local Wrangler 4.131.1
-previews, and compares them with the candidate. It writes receipts and
-desktop/mobile PNGs to `.artifacts/status-publication-outcomes/`.
+The runner archives the baseline, starts isolated local previews using the
+repository's frozen Wrangler dependency, and compares them with the candidate.
+It writes receipts and desktop/mobile PNGs to `.artifacts/status-publication-outcomes/`.
 It closes its browsers, process groups and temporary state on success or failure.
-The npm tool acquisition may need network; Worker outbound fetch is denied,
+The frozen dependency installation may need network; Worker outbound fetch is denied,
 browser requests are restricted to the local preview, and production config,
 credentials and bindings are not supplied.
 
@@ -39,7 +39,8 @@ from this mode must be recorded separately; the Worker receipt does not claim
 browser validation.
 An already installed Wrangler can be selected with
 `PUBLICATION_PROOF_WRANGLER=/absolute/path/to/wrangler`; its reported version is
-recorded in the receipt, avoiding a new package download for each preview.
+recorded in the receipt. The default executable is the frozen dependency in this
+checkout, resolved before changing to temporary state.
 
 ## Automated harness coverage
 
@@ -81,6 +82,19 @@ is not changed or certified by this composition repair.
 
 ## Status telemetry failure retention
 
+### Short census pages
+
+```sh
+node docs/proof/status-publication-outcomes/run-proof.mjs a76b6b0021ccf27fc844ea20fc8dea87b3a56f39 --short-census-pages --worker-only
+```
+
+This mode checks short first pages for both runs and jobs over real Worker HTTP
+and SQLite. It verifies continued pagination, missing-row counts, incomplete run
+telemetry, warm-cache reuse and a SQLite restart. The receipt is
+`short-census-pages-summary.json`. It does not prove a complete live GitHub census
+or resolution of a production incident. The dashboard status owner updates this
+recipe when pagination or the fixture changes; receipts record exact revisions.
+
 ### Workflow observation reconciliation
 
 The dashboard collector selects a single observation per workflow run before
@@ -104,9 +118,29 @@ cause or fix for production request timeouts. The source capsule procedure below
 also applies to this mode. Update this recipe when observation selection,
 projections or the fixture changes; exact source identities are in each receipt.
 
-Named follow-up: workflow-job cache entries are keyed by run ID without binding
-the rerun attempt. This proof uses isolated job caches and does not certify that
-separate cache-lifecycle boundary.
+### Workflow attempt cache lifecycle
+
+```sh
+node docs/proof/status-publication-outcomes/run-proof.mjs d2194cade55ff8c69b669c6f1b87d82bf90cba74 --workflow-attempts
+```
+
+This mode retains one real SQLite store across each attempt transition. A
+completed first attempt must not hide an active rerun. A selected completed
+second attempt must supply its health sample even when the latest endpoint
+has already advanced to a third attempt. It checks cold collection, warm reuse
+and SQLite restart through `/api/status`, with distinct jobs and outcomes per
+attempt. The receipt is `workflow-attempts-summary.json`.
+
+Job requests use GitHub's [attempt-specific endpoint](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt).
+The shared job cache is bound to the selected run and attempt; the repository
+health aggregate is reusable only for the same completed-attempt sample.
+Unbound transient job caches expire normally and are not migrated. Missing
+attempt identity reports unavailable telemetry instead of guessing the latest
+attempt. Pagination limits, timeouts and retry policy are unchanged.
+This proves the cache lifecycle, not the cause or recovery of a production
+timeout. The dashboard status owner maintains this recipe; update it when job
+binding, health sampling or the fixture changes. Each receipt records its exact
+source revisions.
 
 Run the paired cold collection, warm snapshot, health-cache reuse, SQLite
 restart, and recovery scenarios without production credentials:

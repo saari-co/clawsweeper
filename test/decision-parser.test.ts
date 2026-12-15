@@ -4,10 +4,84 @@ import test from "node:test";
 
 import { assertMatchesJsonSchema } from "../scripts/hosted-review-canary-proof.mjs";
 
-import { parseDecision } from "../dist/clawsweeper.js";
+import { decisionOutputError } from "../dist/review-decision-repair.js";
+import { requireReviewRecord, reviewRecordFrontMatterLine } from "../dist/review-record.js";
+import { parseDecision, reviewDecisionSchemaText } from "../dist/clawsweeper.js";
 import { createDecisionParser } from "../dist/clawsweeper-decision-parser.js";
 import { changelogReviewDecision, closeDecision, item, reviewFinding } from "./helpers.ts";
 import { neutralizeOwnedSectionSpoofing } from "../dist/clawsweeper-report-helpers.js";
+
+test("PR model output has no classification ownership; issue and stored fields remain compatible", () => {
+  const parser = createDecisionParser({
+    neutralizeOwnedSectionSpoofing: (value) => value,
+    sanitizeArchitectureDiagram: (value) => value,
+  });
+  const raw = closeDecision({
+    decision: "keep_open",
+    closeReason: "none",
+    triagePriority: "P2",
+    impactLabels: ["impact:message-loss"],
+    labelJustifications: [
+      { label: "P2", reason: "Normal delivery bug." },
+      { label: "impact:message-loss", reason: "Messages are dropped." },
+    ],
+    reviewFindings: [reviewFinding({ priority: 1 })],
+  });
+  const pr = parser.parseDecision(raw, item({ kind: "pull_request" }));
+  assert.equal(pr.triagePriority, "none");
+  assert.deepEqual(pr.impactLabels, []);
+  assert.deepEqual(pr.labelJustifications, []);
+  assert.equal(pr.reviewFindings[0]?.priority, 1);
+  const { triagePriority: _priority, impactLabels: _impact, ...withoutClassification } = raw;
+  assert.equal(
+    parser.parseDecision(withoutClassification, item({ kind: "pull_request" })).triagePriority,
+    "none",
+  );
+  assert.equal(parser.parseDecision(raw, item({ kind: "issue" })).triagePriority, "P2");
+  assert.equal(
+    parser.parseStoredDecisionFields(raw, item({ kind: "pull_request" })).triagePriority,
+    "P2",
+  );
+});
+
+test("issue replies omit patch judgments but persist a full version-one decision", () => {
+  const subject = item({ kind: "issue" });
+  const source = closeDecision();
+  const { reason: _reason, ...owner } = source.likelyOwners[0]!;
+  const raw = {
+    ...source,
+    likelyOwners: [{ ...owner, history: null }],
+    agentsPolicyStatus: { status: "found_applied" },
+    maintainerDecision: { ...source.maintainerDecision, likelyOwner: { person: "" } },
+  };
+  const schema = JSON.parse(reviewDecisionSchemaText("issue"));
+  const reply = Object.fromEntries(
+    Object.entries(raw).filter(([key]) => Object.hasOwn(schema.properties, key)),
+  );
+  assert.ok(!("testingReview" in reply));
+  assert.ok(!("prRating" in reply));
+  assertMatchesJsonSchema(reply, schema);
+  assert.equal(decisionOutputError(JSON.stringify(reply), subject), undefined);
+  const parsed = parseDecision(reply, subject);
+  assert.deepEqual(parsed.testingReview, source.testingReview);
+  assert.equal(parsed.prRating.overallTier, "NA");
+  assert.equal(parsed.overallCorrectness, "not a patch");
+  assert.equal(parsed.triagePriority, "P2");
+  assert.deepEqual(parsed.reviewFindings, []);
+  const line = reviewRecordFrontMatterLine({ decision: parsed }, subject);
+  assert.ok(line);
+  assert.deepEqual(
+    requireReviewRecord(
+      `---\nrepository: openclaw/openclaw\ntype: issue\nnumber: 123\n${line}\n---\n`,
+    ).decision,
+    parsed,
+  );
+  assert.throws(
+    () => parseDecision({ ...reply, securityReview: undefined }, subject),
+    /securityReview/,
+  );
+  assert.throws(() => parseDecision(reply, item({ kind: "pull_request" })), /reviewFindings/);
+});
 
 test("model close decisions validate subject kind while stored reports remain readable", () => {
   const parser = createDecisionParser({
@@ -222,6 +296,20 @@ test("model decisions omit host-owned owner and policy fields", () => {
 });
 
 test("next-step parsing preserves absent legacy intent and validates supplied assessments", () => {
+  const held = closeDecision({ nextStep: { kind: "author_hold", text: "Wait for the author." } });
+  const parser = createDecisionParser({
+    neutralizeOwnedSectionSpoofing,
+    sanitizeArchitectureDiagram: (value) => value,
+  });
+  assert.deepEqual(parser.parseStoredDecisionFields(held, item()).nextStep, held.nextStep);
+  for (const raw of [
+    held,
+    closeDecision({ nextStep: { kind: "pending", text: "Wait for the author." } }),
+  ]) {
+    assert.throws(() => parseDecision(raw), {
+      message: "decision.nextStep.kind must be none, required, or maintainer",
+    });
+  }
   assert.equal(parseDecision(closeDecision()).nextStep, undefined);
   for (const nextStep of [
     { kind: "none", text: "" },

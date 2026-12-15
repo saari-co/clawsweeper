@@ -618,12 +618,21 @@ function applyObservation(options: {
   };
 }
 
-async function guardedDeadLetterFixture(number: number, env: Record<string, string> = {}) {
+async function guardedDeadLetterFixture(
+  number: number,
+  env: Record<string, string> = {},
+  setup?: (
+    item: ReturnType<typeof leasedExactReviewPublicationItem>,
+    items: Record<string, unknown>,
+  ) => void,
+) {
   const storage = new MemoryDurableStorage();
   const item = leasedExactReviewPublicationItem(number, `${number}0`);
   item.attempts = 2;
   Object.assign(item, { publicationFailureAttempts: 2 });
-  await storage.put("exact-review-queue", { deliveries: {}, items: { [item.key]: item } });
+  const items: Record<string, unknown> = { [item.key]: item };
+  setup?.(item, items);
+  await storage.put("exact-review-queue", { deliveries: {}, items });
   const queue = new ExactReviewQueue({ storage }, env);
   const complete = await queue.fetch(
     new Request("https://clawsweeper-exact-review-queue/complete", {
@@ -641,7 +650,15 @@ async function guardedDeadLetterFixture(number: number, env: Record<string, stri
       }),
     }),
   );
-  assert.deepEqual(await complete.json(), { ok: true, requeued: false });
+  // A command-bearing publication also reports its terminal finalization.
+  assert.deepEqual(
+    { ...(await complete.json()), terminal_finalization: undefined },
+    {
+      ok: true,
+      requeued: false,
+      terminal_finalization: undefined,
+    },
+  );
   const listed = await (
     await queue.fetch(
       new Request("https://clawsweeper-exact-review-queue/dead-letters/list", {
@@ -671,6 +688,7 @@ function completedReviewRun(id: number, itemNumber: number, conclusion: string, 
   const now = Date.now();
   return {
     id,
+    run_attempt: 1,
     name: "Review ClawSweeper items",
     display_title: `Review event item openclaw/openclaw#${itemNumber}`,
     status: "completed",
@@ -683,14 +701,19 @@ function completedReviewRun(id: number, itemNumber: number, conclusion: string, 
 
 async function activePrFetch(input: RequestInfo | URL) {
   const url = String(input);
+  const pathname = new URL(url).pathname;
   if (url.includes("/actions/workflows/repair-cluster-worker.yml/runs")) {
     return jsonResponse({ workflow_runs: [] });
   }
-  if (url.includes("/repos/openclaw/clawsweeper/actions/runs")) {
+  if (/^\/repos\/openclaw\/clawsweeper\/actions\/runs\/\d+\/attempts\/1\/jobs$/.test(pathname)) {
+    return jsonResponse({ total_count: 0, jobs: [] });
+  }
+  if (pathname === "/repos/openclaw/clawsweeper/actions/runs") {
     return jsonResponse({
       workflow_runs: [
         {
           id: 1,
+          run_attempt: 1,
           name: "ClawSweeper",
           display_title: "Review event item openclaw/openclaw#80609",
           status: "in_progress",

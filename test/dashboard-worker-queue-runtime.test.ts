@@ -77,6 +77,21 @@ test("signed admission reports the queue revision independently from the outer W
   }
 });
 
+test("publication admission retains the delivery ID bound by older bundle writers", () => {
+  const { publication } = exactReviewPublicationOverrides(42, "123");
+  const producerDecision = {
+    ...publication.producerDecision,
+    bayJourneyDeliveryId: "old-delivery",
+  };
+  const decision = exactReviewDecisionFrom({
+    ...producerDecision,
+    sourceAction: "exact_review_artifact_publish",
+    publication: { ...publication, producerDecision },
+  });
+  assert.deepEqual(decision?.publication?.producerDecision, producerDecision);
+  assert.ok(decision && !Object.hasOwn(decision, "bayJourneyDeliveryId"));
+});
+
 test("legacy proof fields are ignored by decision and persisted queue parsing", async () => {
   for (const proofAllowedScenarios of [null, "invalid", [], ["retired-scenario"]]) {
     const item = leasedExactReviewQueueItem(70, "700");
@@ -603,6 +618,7 @@ test("alarm scheduling keeps a closed reason set and stable tie priority", async
       "payload_maintenance",
       "backfill_shadow_cleanup",
       "hydration_cache_cleanup",
+      "superseded_receipt",
     ],
   );
 
@@ -2654,6 +2670,204 @@ test("exact-review queue terminalizes every admitted ordinary publication before
     assert.equal(terminal.items.length, 0);
   });
 });
+
+function reportlessCommandRequest(runId = "46056397701", revision = 15) {
+  const repo = "openclaw/openclaw";
+  const number = 142456;
+  const { publication } = exactReviewPublicationOverrides(
+    number,
+    runId,
+    "artifact_retention_recovery",
+    revision,
+    repo,
+  );
+  return buildExactReviewQueueRequest(
+    `closed-command-${runId}`,
+    number,
+    "exact_review_artifact_publish",
+    "pull_request",
+    repo,
+    {
+      publication: {
+        ...publication,
+        liveProceeded: false,
+        liveTerminalNoop: true,
+        producerDecision: {
+          ...publication.producerDecision,
+          itemKind: "pull_request",
+          sourceEvent: "pull_request",
+          statusCommentId: 5590514552,
+          bayJourneyDeliveryId: "retired-delivery",
+        },
+      },
+    },
+  );
+}
+
+for (const batching of [true, false]) {
+  for (const liveState of ["closed", "open"] as const) {
+    test(`a reportless recovery command resolves the ${liveState} target with batching ${batching}`, async () => {
+      const harness = createExactReviewAdmissionHarness(
+        () => jsonResponse({ state: liveState, head: { sha: "a".repeat(40) } }),
+        {
+          publicationBatching: batching,
+          publicationBatchSize: "1",
+          captureBatchDispatch: true,
+        },
+      );
+      await withExactReviewAdmissionHarness(harness, async () => {
+        assert.equal((await harness.queue.fetch(reportlessCommandRequest())).status, 202);
+        // Matching producer retries may retain the earlier queue key.
+        assert.equal(
+          (await harness.queue.fetch(reportlessCommandRequest("46056397702"))).status,
+          202,
+        );
+        await harness.queue.alarm();
+        assert.equal(harness.batchDispatches, 0, "there is no artifact to publish");
+        const state = await harness.storage.get("exact-review-queue");
+        const items = Object.values(state.items);
+        assert.equal(items.length, 1);
+        const [next] = items;
+        assert.equal(next.decision.statusCommentId, 5590514552);
+        if (liveState === "closed") {
+          assert.equal(next.terminalFinalization?.disposition, "target_closed");
+          assert.equal(next.terminalFinalization.statusState, "Complete");
+          assert.match(next.terminalFinalization.statusDetail, /item is closed/i);
+        } else {
+          assert.equal(next.key, "openclaw/openclaw#142456");
+          assert.equal(next.decision.sourceAction, "artifact_retention_recovery");
+          assert.equal(next.decision.publication, undefined);
+          assert.equal(Object.hasOwn(next.decision, "bayJourneyDeliveryId"), false);
+        }
+      });
+    });
+  }
+}
+
+test("a reportless recovery command preserves the successor admitted during its live read", async () => {
+  let replaceDuringProbe: (() => Promise<void>) | undefined;
+  const harness = createExactReviewAdmissionHarness(
+    async () => {
+      const replace = replaceDuringProbe;
+      replaceDuringProbe = undefined;
+      await replace?.();
+      return jsonResponse({ state: "closed" });
+    },
+    { publicationBatching: true, publicationBatchSize: "1", captureBatchDispatch: true },
+  );
+  const enqueue = (revision: number) =>
+    harness.queue.fetch(reportlessCommandRequest(String(46056397700 + revision), revision));
+  await withExactReviewAdmissionHarness(harness, async () => {
+    assert.equal((await enqueue(1)).status, 202);
+    replaceDuringProbe = async () => {
+      assert.equal((await enqueue(2)).status, 202);
+    };
+    await harness.queue.alarm();
+    assert.equal(replaceDuringProbe, undefined);
+    const state = await harness.storage.get("exact-review-queue");
+    const items = Object.values(state.items);
+    assert.ok(items.some((item) => item.decision.publication?.leaseRevision === 2));
+    assert.ok(items.every((item) => item.terminalFinalization?.disposition !== "target_closed"));
+  });
+});
+
+test("a reportless recovery command survives an unrelated active review on reopen", async () => {
+  const harness = createExactReviewAdmissionHarness(() => jsonResponse({ state: "open" }), {
+    publicationBatching: true,
+    publicationBatchSize: "1",
+    captureBatchDispatch: true,
+  });
+  await withExactReviewAdmissionHarness(harness, async () => {
+    const active = leasedExactReviewQueueItem(142456, "701", 1);
+    const decision = { ...active.decision, itemKind: "pull_request", sourceEvent: "pull_request" };
+    await harness.storage.put("exact-review-queue", {
+      deliveries: {},
+      items: { [active.key]: { ...active, decision, leaseDecision: decision } },
+    });
+    assert.equal((await harness.queue.fetch(reportlessCommandRequest())).status, 202);
+    await harness.queue.alarm();
+    const state = await harness.storage.get("exact-review-queue");
+    assert.equal(state.items[active.key].claimedRunId, "701");
+    const pending = state.items["openclaw/openclaw#142456@publish:46056397701:1"];
+    assert.equal(
+      pending?.state,
+      "pending",
+      "the active review cannot acknowledge the unrelated command",
+    );
+    assert.equal(pending.decision.publication.producerDecision.statusCommentId, 5590514552);
+    assert.ok(pending.nextAttemptAt > Date.now());
+    assert.equal(harness.batchDispatches, 0);
+  });
+});
+
+for (const visibility of ["retryable", "terminal"] as const) {
+  test(`a reportless recovery command handles a ${visibility} public target probe without a batch claim`, async () => {
+    let admission: HostedPublicTargetProbe = "public";
+    let liveReads = 0;
+    const harness = createExactReviewAdmissionHarness(
+      () => {
+        liveReads++;
+        return jsonResponse({ state: "closed" });
+      },
+      {
+        publicationBatching: true,
+        publicationBatchSize: "1",
+        captureBatchDispatch: true,
+        hostedPublicTargetProbe: async () => admission,
+      },
+    );
+    await withExactReviewAdmissionHarness(harness, async () => {
+      assert.equal((await harness.queue.fetch(reportlessCommandRequest())).status, 202);
+      const claim = async (id: string) =>
+        (
+          await harness.queue.fetch(
+            new Request("https://queue/publication-batches/claim", {
+              method: "POST",
+              body: JSON.stringify({ claim_id: id, lease_owner: "worker-1", max_items: 1 }),
+            }),
+          )
+        ).json();
+      assert.equal((await claim("before-alarm")).claimed, false);
+      admission = visibility;
+      await harness.queue.alarm();
+      admission = "public";
+      assert.equal((await claim("after-alarm")).claimed, false);
+      assert.equal(harness.batchDispatches, 0);
+      assert.equal(liveReads, 0);
+      const state = await harness.storage.get("exact-review-queue");
+      if (visibility === "terminal") {
+        assert.deepEqual(Object.keys(state.items), []);
+      } else
+        assert.ok(
+          Object.values(state.items).some(
+            (item) => item.state === "pending" && item.nextAttemptAt > Date.now(),
+          ),
+        );
+    });
+  });
+}
+
+for (const batching of [true, false]) {
+  test(`a reportless recovery command respects the item read's retry deadline with batching ${batching}`, async () => {
+    const harness = createExactReviewAdmissionHarness(
+      () => new Response("rate limited", { status: 429, headers: { "retry-after": "120" } }),
+      { publicationBatching: batching, publicationBatchSize: "1", captureBatchDispatch: true },
+    );
+    await withExactReviewAdmissionHarness(harness, async () => {
+      assert.equal((await harness.queue.fetch(reportlessCommandRequest())).status, 202);
+      const beforeRead = Date.now();
+      await harness.queue.alarm();
+      const state = await harness.storage.get("exact-review-queue");
+      const pending = state.items["openclaw/openclaw#142456@publish:46056397701:1"];
+      assert.equal(pending?.state, "pending");
+      assert.ok(
+        pending.nextAttemptAt >= beforeRead + 120_000,
+        "GitHub's retry-after deadline must survive settlement",
+      );
+      assert.equal(harness.dispatched.length + harness.batchDispatches, 0);
+    });
+  });
+}
 
 test("terminal publication cleanup does not block review admission in the same alarm", async () => {
   const publicationNumber = 9220;
@@ -12260,6 +12474,112 @@ test("dead-letter inventory reports the target fence that guarded cleanup enforc
     }),
   );
   assert.deepEqual(await resolved.json(), { ok: true, resolved: 0, skipped: 1, unparked: 0 });
+});
+
+test("guarded dead-letter cleanup is not fenced by a parked hold on its target", async () => {
+  // Production: closed openclaw/openclaw#167796 kept its fresh review parked as
+  // scanner_refused. Inventory and the guarded resolve both counted that hold
+  // as active work, so the closed target's dead letter was never cleaned up.
+  const number = 1802;
+  const { storage, queue, id } = await guardedDeadLetterFixture(number, {}, (_item, items) => {
+    const held = leasedExactReviewQueueItem(number, "held");
+    Object.assign(held, { state: "parked", parkedReason: "scanner_refused" });
+    items[held.key] = held;
+  });
+  const setHeldState = async (state: string) => {
+    const queued = storage.sql.readNormalizedQueue() as {
+      items: Record<string, { state: string }>;
+    };
+    queued.items[`openclaw/openclaw#${number}`].state = state;
+    await storage.put("exact-review-queue", queued);
+  };
+  const inventory = async () => {
+    const listed = await (
+      await queue.fetch(
+        new Request("https://clawsweeper-exact-review-queue/dead-letters/list", {
+          method: "POST",
+          body: JSON.stringify({ limit: 10 }),
+        }),
+      )
+    ).json();
+    const { eligible, reason } = listed.dead_letters[0].fresh_recovery;
+    return { eligible, reason };
+  };
+  const resolve = async () =>
+    (
+      await queue.fetch(
+        new Request("https://clawsweeper-exact-review-queue/dead-letters/resolve", {
+          method: "POST",
+          body: JSON.stringify({
+            ids: [id],
+            note: `automatic reconciliation: canonical target openclaw/openclaw#${number} is closed`,
+            resolution_aliases: [{ id, aliases: [`openclaw/openclaw#${number}`] }],
+          }),
+        }),
+      )
+    ).json();
+
+  // Running work still fences cleanup.
+  await setHeldState("leased");
+  assert.deepEqual(await inventory(), { eligible: false, reason: "fresh_review_already_active" });
+  assert.deepEqual(await resolve(), { ok: true, resolved: 0, skipped: 1, unparked: 0 });
+
+  // A parked hold is neither recoverable nor running work.
+  await setHeldState("parked");
+  assert.deepEqual(await inventory(), { eligible: false, reason: "fresh_review_parked" });
+  assert.deepEqual(await resolve(), { ok: true, resolved: 1, skipped: 0, unparked: 0 });
+  const state = (await storage.get("exact-review-queue")) as {
+    items: Record<string, { state: string; parkedReason?: string }>;
+  };
+  assert.equal(state.items[`openclaw/openclaw#${number}`].parkedReason, "scanner_refused");
+});
+
+test("guarded fresh recovery moves an older-head dead letter to the live head", async () => {
+  const number = 1803;
+  const recordedHead = "a".repeat(40);
+  const liveHead = "b".repeat(40);
+  const { storage, queue, id } = await guardedDeadLetterFixture(number, {}, (item) => {
+    item.decision.publication!.producerDecision.sourceHeadSha = recordedHead;
+  });
+  const recover = (target: Record<string, string>) =>
+    queue.fetch(
+      new Request("https://clawsweeper-exact-review-queue/dead-letters/recover-fresh", {
+        method: "POST",
+        body: JSON.stringify({
+          ids: [id],
+          idempotency_key: `operator:${number}:${target.source_head_sha ?? "none"}`,
+          inventory_fingerprint: deadLetterFingerprint([id]),
+          recovery_aliases: [{ id, aliases: [`openclaw/openclaw#${number}`] }],
+          recovery_targets: [{ id, target: `openclaw/openclaw#${number}`, ...target }],
+        }),
+      }),
+    );
+
+  // A head-pinned row needs the live head the operator observed.
+  assert.deepEqual(await (await recover({})).json(), {
+    ok: true,
+    recovered: 0,
+    deduped: 0,
+    skipped: 1,
+    unparked: 0,
+  });
+  assert.deepEqual(await (await recover({ source_head_sha: liveHead })).json(), {
+    ok: true,
+    recovered: 1,
+    deduped: 0,
+    skipped: 0,
+    unparked: 0,
+  });
+  const state = (await storage.get("exact-review-queue")) as {
+    items: Record<
+      string,
+      { state: string; decision: { sourceHeadSha?: string; sourceHeadVerified?: boolean } }
+    >;
+  };
+  const recovered = state.items[`openclaw/openclaw#${number}`];
+  assert.equal(recovered.state, "pending");
+  assert.equal(recovered.decision.sourceHeadSha, liveHead);
+  assert.equal(recovered.decision.sourceHeadVerified, true);
 });
 
 test("guarded dead-letter recovery rejects inventory changes inside its transaction", async () => {

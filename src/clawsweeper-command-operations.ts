@@ -1,3 +1,4 @@
+import { configuredGitcrawlClusterService } from "./gitcrawl-cluster-service.js";
 import { existsSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { recordWorkflowPhaseEvent } from "./action-ledger-runtime.js";
@@ -12,7 +13,7 @@ import {
   type ActionEventStatus,
   type ActionEventSubject,
 } from "./action-ledger.js";
-import { CLAWSWEEPER_BOT_LOGINS } from "./clawsweeper-bot-identity.js";
+import { CLAWSWEEPER_APP_BOT_LOGINS } from "./clawsweeper-bot-identity.js";
 import { createApplyActionLedger } from "./clawsweeper-apply-ledger.js";
 import { boolArg, numberArg, stringArg, type Args } from "./clawsweeper-args.js";
 import { createFailedReviewRetryWorkflow } from "./clawsweeper-failed-review-retry.js";
@@ -20,9 +21,16 @@ import {
   expireReviewStartStatusLease,
   losslessReviewComment,
 } from "./clawsweeper-review-comment-state.js";
-import { ReviewLeaseSupersededError } from "./clawsweeper-review-comment-leases.js";
+import {
+  deleteOwnedReviewStartPlaceholder,
+  ReviewLeaseSupersededError,
+} from "./clawsweeper-review-comment-leases.js";
 import { backgroundReviewFromEnv } from "./clawsweeper-review-lease.js";
-import { clearInPlaceReviewStartStatus, trailingHtmlComments } from "./review-comment-markers.js";
+import {
+  clearInPlaceReviewStartStatus,
+  reviewStartLeaseCommentMarker,
+  trailingHtmlComments,
+} from "./review-comment-markers.js";
 import type {
   ExactReviewQueueAuthority,
   ExpectedIssueSourceRevisionOptions,
@@ -66,7 +74,7 @@ interface CreateCommandOperationsDependencies {
     redactionVersion: string;
     fieldsDropped: readonly ["body", "comments", "diff", "logs", "patch", "prompt"];
   };
-  applyDecisionsCommandInner: (args: Args, runtimeBudget: GitHubRuntimeBudget) => void;
+  applyDecisionsCommandInner: (args: Args, runtimeBudget: GitHubRuntimeBudget) => Promise<void>;
   artifactTargetIsOpen: (number: number, openNumbers: Set<number> | null) => boolean;
   codexFailureReason: (detail: string, errorCode?: string | null) => string;
   currentReviewRevision: (item: Item) => string;
@@ -248,11 +256,19 @@ export function createCommandOperations(dependencies: CreateCommandOperationsDep
     const comment = losslessReviewComment(commentId);
     if (!comment) return;
     const body = typeof comment.body === "string" ? comment.body : "";
-    if (!CLAWSWEEPER_BOT_LOGINS.has(String((comment.user as { login?: string })?.login ?? "")))
+    if (!CLAWSWEEPER_APP_BOT_LOGINS.has(String((comment.user as { login?: string })?.login ?? "")))
       return;
     const releaseOwner = stringArg(args.release_owner, "");
-    const startedMarker = trailingHtmlComments(body).at(-2) ?? "";
-    if (releaseOwner && startedMarker.match(/\bowner=([^\s>]+)/)?.[1] !== releaseOwner) return;
+    const markers = trailingHtmlComments(body);
+    const startedMarker = markers.at(-2) ?? "";
+    const expectedOwner = releaseOwner || stringArg(args.review_lease_owner, "");
+    if (expectedOwner && startedMarker.match(/\bowner=([^\s>]+)/)?.[1] !== expectedOwner) return;
+    if (releaseOwner && markers.at(-1) === reviewStartLeaseCommentMarker(itemNumber)) {
+      if (/\sitem=(\d+)(?=\s|-->)/.exec(startedMarker)?.[1] === String(itemNumber)) {
+        deleteOwnedReviewStartPlaceholder(itemNumber, { owner: releaseOwner, commentId }, comment);
+      }
+      return;
+    }
     const expired = releaseOwner
       ? clearInPlaceReviewStartStatus(body, itemNumber)
       : expireReviewStartStatusLease(body, new Date().toISOString(), itemNumber);
@@ -540,14 +556,15 @@ export function createCommandOperations(dependencies: CreateCommandOperationsDep
     );
   }
 
-  function applyDecisionsCommand(args: Args): void {
+  async function applyDecisionsCommand(args: Args): Promise<void> {
+    configuredGitcrawlClusterService();
     const runtimeBudget = applyRuntimeBudget(
       numberArg(args.max_runtime_ms, 0),
       process.env.CLAWSWEEPER_APPLY_TOKEN_DEADLINE_MS,
     );
-    withGitHubRuntimeBudget(runtimeBudget, () => {
+    await withGitHubRuntimeBudget(runtimeBudget, async () => {
       try {
-        applyDecisionsCommandInner(args, runtimeBudget);
+        await applyDecisionsCommandInner(args, runtimeBudget);
       } catch (error) {
         if (error instanceof GitHubRuntimeBudgetError && runtimeBudget.onYield) {
           runtimeBudget.onYield(error.reason);

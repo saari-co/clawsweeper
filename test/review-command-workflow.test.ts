@@ -85,10 +85,6 @@ const reviewedUri = readFileSync("test/action-ledger-runtime.test.ts", "utf8")
   );
 assert.ok(reviewedUri);
 const fixtureQuote = `Reference [fixture](${reviewedUri}). Changed [fixture](${reviewedUri}?unreviewed).`;
-const safeFixtureQuote = fixtureQuote.replace(
-  reviewedUri,
-  "[reviewed synthetic URI omitted; inspect test/action-ledger-runtime.test.ts]",
-);
 
 function structuralRecord(
   activityUpdatedAt: string,
@@ -249,7 +245,7 @@ function testScheduledCacheScenario(
       : publicationCase
         ? `${scenario} publication policy ${publicationCase.name}`
         : `scheduled ${scenario} preserves admission and terminal ledger classification`;
-  test(name, (t) => {
+  test(name, async (t) => {
     const refuseScan = scenario.endsWith("refusal");
     const findingRefusal = scenario.includes("findings-refusal");
     const closedBeforeSelection = scenario.startsWith("closed-");
@@ -568,6 +564,14 @@ else {
     const oldEnv = process.env;
     process.env = {
       ...oldEnv,
+      ...(findingRefusal
+        ? {
+            CLAWSWEEPER_EXACT_TUPLE_CONFIG: join(
+              process.cwd(),
+              "test/fixtures/saari-exact-tuple-overlay.json",
+            ),
+          }
+        : {}),
       ...(mediaCase ? { PATH: `${tools}:${oldEnv.PATH}` } : {}),
       CLAWSWEEPER_ACTION_LEDGER_FORCE: "1",
       CLAWSWEEPER_ACTION_LEDGER_PARTITION_DATE: "2026-08-28",
@@ -623,7 +627,7 @@ else {
       buildLocalRangeReview: () => {
         throw new Error("local range must not run");
       },
-      collectItemContext: () => {
+      collectItemContext: async () => {
         hydrationCalls += 1;
         if (!hydrated) throw new Error("scheduled structural cache hit must not hydrate");
         if (cacheRecovery) assert.equal(reviewTreeAttempts, 1);
@@ -697,9 +701,9 @@ process.exitCode = 1;
         lastFullReviewDecision: "keep_open",
         structuralRecord: (fresh || contentPath) && !cacheRecovery ? null : priorRecord,
       }),
-      fetchReviewStructuralRecord: ({ onPullIdentity }) => {
+      fetchReviewStructuralRecord: async ({ onPullIdentity }) => {
         structuralFetches += 1;
-        if (pull) onPullIdentity?.({ baseSha: baseSha, headSha });
+        if (pull) onPullIdentity?.({ baseSha: baseSha, headSha, trustBase: true });
         return currentRecord;
       },
       finishReviewActionLedgerItem: (options: { completionReason?: string }) => {
@@ -861,7 +865,7 @@ process.exitCode = 1;
         serviceTier,
       }) => {
         assert.equal(
-          prompt,
+          prompt?.text,
           "Review the current item.",
           "workflow supplies the runtime prompt; media fallback is unreachable",
         );
@@ -1005,7 +1009,7 @@ process.exitCode = 1;
             ? ["--expected-source-revision", "c".repeat(64)]
             : []),
         ];
-        reviewCommand(
+        return reviewCommand(
           parseArgs(
             preflightCase
               ? [
@@ -1073,7 +1077,7 @@ process.exitCode = 1;
           console.error = () => {};
           process.exitCode = undefined;
           try {
-            execute();
+            await execute();
             assert.equal(process.exitCode, 1);
             assert.equal(generationCalls, 2);
             assert.equal(stdout.length, 1);
@@ -1089,10 +1093,10 @@ process.exitCode = 1;
             process.exitCode = priorExitCode;
           }
         } else if (outputCase.surface === "history") {
-          assert.throws(execute, /metadata exceeded/);
+          await assert.rejects(execute, /metadata exceeded/);
           assert.equal(readFileSync(historyPath, "utf8"), "prior history");
         } else if (mediaCase) {
-          execute();
+          await execute();
           assert.equal(generationCalls, 2);
           const calls = readFileSync(mediaCalls, "utf8").trim().split("\n");
           assert.deepEqual(
@@ -1119,7 +1123,7 @@ process.exitCode = 1;
             assert.equal(existsSync(join(artifactDir, "codex")), false);
           }
         } else {
-          assert.throws(execute, /(?:metadata|report).*exceeded.*byte limit/);
+          await assert.rejects(execute, /(?:metadata|report).*exceeded.*byte limit/);
           assert.equal(existsSync(join(artifactDir, `${ITEM_NUMBER}.md`)), false);
           assert.equal(generationCalls, outputCase.surface === "metadata" || !fresh ? 0 : 1);
           if (!fresh) {
@@ -1143,7 +1147,7 @@ process.exitCode = 1;
         console.error = (value?: unknown) => stderr.push(String(value));
         process.exitCode = undefined;
         try {
-          execute();
+          await execute();
           const expectedExit =
             partialJsonFailure === "findings"
               ? 79
@@ -1177,7 +1181,7 @@ process.exitCode = 1;
           : incompleteSource
             ? "incomplete_source"
             : "scanner_failed";
-        assert.throws(execute, (error) => {
+        await assert.rejects(execute, (error) => {
           assert.ok(error instanceof AgentInputScanError);
           assert.equal(error.reason, reason);
           assert.equal(
@@ -1282,7 +1286,7 @@ process.exitCode = 1;
             if (!exactFailure) {
               const firstBytes = readFileSync(join(diagnosticDir, "manifest.json"), "utf8");
               process.env.GITHUB_RUN_ID = "124";
-              assert.throws(
+              await assert.rejects(
                 execute,
                 (error) =>
                   error instanceof AgentInputScanError &&
@@ -1337,7 +1341,7 @@ process.exitCode = 1;
         return;
       }
       if (settlementFailure) {
-        assert.throws(execute, (error) => error === unsettled);
+        await assert.rejects(execute, (error) => error === unsettled);
         assert.equal(reviewTreeAttempts, 1);
         assert.equal(reviewTreeCleanupCalls, 0);
         assert.equal(generationCalls, 0);
@@ -1359,7 +1363,7 @@ process.exitCode = 1;
               ? "review_blob_metadata_unavailable"
               : "review_checkout_unavailable";
         const nativeFailure = fetchFailure || nativeCheckoutFailure;
-        assert.throws(execute, (error) => {
+        await assert.rejects(execute, (error) => {
           assert.ok(error instanceof ReviewSourcePreparationError);
           assert.equal(error.diagnosticReason, reason);
           assert.equal(error instanceof ReviewGitError, nativeFailure);
@@ -1426,7 +1430,7 @@ process.exitCode = 1;
         return;
       }
       if (codexFailure || preparationFailure) {
-        assert.throws(execute, /Codex failed/);
+        await assert.rejects(execute, /Codex failed/);
         assert.equal(generationCalls, 1);
         assert.equal(reviewTreeCleanupCalls, 1);
         assert.equal(existsSync(providerCalls), false);
@@ -1454,7 +1458,7 @@ process.exitCode = 1;
         return;
       }
       if (heldElsewhere) {
-        execute();
+        await execute();
         // Another worker holds the elected lease. The workflow retries when that lease expires.
         assert.deepEqual(
           JSON.parse(readFileSync(join(artifactDir, "coordination-held.json"), "utf8")),
@@ -1466,11 +1470,11 @@ process.exitCode = 1;
         return;
       }
       if (scenario === "empty-batch-selection") {
-        assert.throws(execute, /A supplied review lease requires exactly one selected item/);
+        await assert.rejects(execute, /A supplied review lease requires exactly one selected item/);
         assert.equal(generationCalls, 0);
         return;
       }
-      execute();
+      await execute();
 
       if (preflightCase) {
         const report = readFileSync(join(artifactDir, `${ITEM_NUMBER}.md`), "utf8");
@@ -1615,7 +1619,7 @@ process.exitCode = 1;
       }
       assert.equal(
         hydrated ? inspectedContext.issue.body : inspectedContext.title,
-        hydrated ? safeFixtureQuote : `Scheduled cache proof. ${safeFixtureQuote}`,
+        hydrated ? fixtureQuote : `Scheduled cache proof. ${fixtureQuote}`,
       );
       assert.equal(context.issue.body, fixtureQuote);
       assert.equal(item.title, `Scheduled cache proof. ${fixtureQuote}`);

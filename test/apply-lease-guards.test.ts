@@ -4,6 +4,8 @@ import test from "node:test";
 import { executeApplyClose } from "../dist/clawsweeper-apply-close-execution.js";
 import { createApplyLeaseGuards } from "../dist/clawsweeper-apply-lease-guards.js";
 import { renderReviewStartStatusComment } from "../dist/clawsweeper.js";
+import { primaryBodySourceSha256 } from "../dist/clawsweeper-primary-body.js";
+import { isExactEventSourceRevisionChange } from "../dist/clawsweeper-source-revision.js";
 import { reviewReportFrontMatter, withReviewRecord } from "./helpers.ts";
 
 const headSha = "a".repeat(40);
@@ -27,7 +29,11 @@ const leaseComment = {
   }),
 };
 
-function leaseGuards(calls: string[], activityBlock: string | null = null) {
+function leaseGuards(
+  calls: string[],
+  activityBlock: string | null = null,
+  pull = (): { state?: string; body?: string } => ({}),
+) {
   return createApplyLeaseGuards({
     canonicalBoundStaleReviewReason: () => {
       calls.push("canonical");
@@ -42,10 +48,11 @@ function leaseGuards(calls: string[], activityBlock: string | null = null) {
     getActiveApplyMutationLease: () => ({ itemNumber: 42, lease }),
     ghJson: () => {
       calls.push("pull");
-      return { head: { sha: headSha } };
+      return { state: "open", head: { sha: headSha }, body: "Reviewed description.", ...pull() };
     },
     GitHubRuntimeBudgetError: class extends Error {},
     initialReviewHeadSha: headSha,
+    initialPullBodySha256: primaryBodySourceSha256({ body: "Reviewed description." }),
     issueReviewCommentState: () => {
       calls.push("comments");
       return { comments: [leaseComment], leaseComments: [leaseComment] };
@@ -64,12 +71,24 @@ function leaseGuards(calls: string[], activityBlock: string | null = null) {
   } as unknown as Parameters<typeof createApplyLeaseGuards>[0]);
 }
 
-test("held-lease mutation boundaries run the review-activity barrier once", () => {
+test("a same-head merge during review context loading blocks a held-lease mutation", () => {
   const calls: string[] = [];
-  assert.equal(leaseGuards(calls).currentApplyMutationLeaseBlockReason(), null);
-  // One two-read activity barrier, then the head/comment/head lease sandwich and
-  // the canonical freshness check. The barrier used to run twice back to back.
-  assert.deepEqual(calls, ["activity", "pull", "comments", "pull", "canonical"]);
+  const guards = leaseGuards(calls, null, () => ({
+    state: calls.includes("canonical") ? "closed" : "open",
+  }));
+  assert.equal(guards.currentApplyMutationLeaseBlockReason(), "pull request closed during apply");
+  assert.deepEqual(calls, ["activity", "pull", "comments", "canonical", "pull"]);
+});
+
+test("same-head body edits block publication and request a fresh review", () => {
+  let body = "Reviewed description.";
+  const guards = leaseGuards([], null, () => ({ body }));
+  assert.equal(guards.currentApplyMutationLeaseBlockReason(), null);
+  body = "Updated description.";
+  const reason = guards.currentApplyMutationLeaseBlockReason();
+  assert.ok(reason);
+  assert.equal(isExactEventSourceRevisionChange("pull_request", reason), true);
+  assert.equal(guards.refreshReviewStartLeaseState().blockReason, reason);
 });
 
 test("review-activity drift still blocks before any lease read", () => {
@@ -86,20 +105,16 @@ test("review-activity drift still blocks before any lease read", () => {
 
 test("lease acquisition keeps its own review-activity barrier", () => {
   const calls: string[] = [];
-  const guards = leaseGuards(calls);
-  assert.equal(
-    guards.acquireApplyMutationLease({
-      comment: undefined,
-      comments: [leaseComment],
-      leaseComments: [leaseComment],
-      headSha,
-      lease: { ...lease, startedAt, expiresAt: startedAt },
-      preserve: false,
-      blockReason: null,
-    }),
-    null,
-  );
-  assert.deepEqual(calls, ["activity", "pull", "comments", "pull", "canonical"]);
+  let missing = false;
+  const guards = leaseGuards(calls, null, () => (missing ? { state: "open", head: {} } : {}));
+  const reserved = guards.refreshReviewStartLeaseState();
+  assert.equal(reserved.lease?.commentId, lease.commentId);
+  calls.length = 0;
+  assert.equal(guards.acquireApplyMutationLease(reserved), null);
+  assert.deepEqual(calls, ["activity", "pull", "comments", "canonical", "pull"]);
+  missing = true;
+  assert.equal(guards.refreshReviewStartLeaseState().incomplete, true);
+  assert.equal(guards.acquireApplyMutationLease(reserved)?.incomplete, true);
 });
 
 // Unknown dependencies fail the test, so the close path uses only the listed fakes.

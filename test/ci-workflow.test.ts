@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
@@ -42,7 +50,7 @@ test(
   "review network smoke installs the exact pin into fresh isolated locations on every run",
   { skip: process.platform === "win32" },
   () => {
-    const root = mkdtempSync(join(tmpdir(), "review-network-install-"));
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "review-network-install-")));
     const tools = join(root, "tools");
     const checkout = join(root, "checkout");
     const temporary = join(root, "temporary");
@@ -208,7 +216,12 @@ test("package admission is dependency-free, bounded and skips only a successful 
   const admission = jobs["package-admission"]!;
   assert.deepEqual(admission.steps[0], {
     uses: "actions/checkout@v7",
-    with: { "fetch-depth": 2, "persist-credentials": false },
+    with: {
+      "fetch-depth": 2,
+      "persist-credentials": false,
+      "sparse-checkout": "/scripts/local-package-admission.mjs",
+      "sparse-checkout-cone-mode": false,
+    },
   });
   assert.deepEqual(admission.steps[1], {
     uses: "actions/setup-node@820762786026740c76f36085b0efc47a31fe5020",

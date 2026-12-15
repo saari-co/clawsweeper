@@ -19,6 +19,13 @@ import { effectiveReviewStatus } from "./clawsweeper-record-metadata.js";
 import { reportReviewDecision, type ReportReviewDecision } from "./report-review-decision.js";
 import { ReviewRecordFormatError } from "./review-record.js";
 import { markdownFiles, numberForMarkdownFile } from "./clawsweeper-repository-paths.js";
+import {
+  assertGitcrawlSynchronousContextSupported,
+  configuredGitcrawlClusterService,
+  readGitcrawlClusterService,
+  type GitcrawlClusterServiceConfig,
+  GitcrawlContextNotPreparedError,
+} from "./gitcrawl-cluster-service.js";
 
 const CREDENTIAL_URI =
   /(https?:\/\/)[\w!#$%&()*+,\-./;<=>?@[\\\]^_{|}~]{0,50}:[\w!#$%&()*+,\-./:;<=>?[\\\]^_{|}~]{3,50}@([a-zA-Z0-9.-]+)/g;
@@ -703,12 +710,23 @@ export function createRelatedContext({
       }));
   }
 
-  function structuralExternalRelationSensitivity(item: Item): boolean | null {
+  async function structuralExternalRelationSensitivity(item: Item): Promise<boolean | null> {
     const seen = new Set<number>([item.number]);
     if (compactLocalRelatedTitleItems(item, seen).length > 0) return true;
     if (item.kind !== "issue") return false;
 
     const repo = targetRepo();
+    try {
+      const service = configuredGitcrawlClusterService();
+      if (service) {
+        const result = await readGitcrawlClusterService(service, repo.toLowerCase(), item.number);
+        // Historical structural completeness cannot prove current acquisition
+        // freshness. Positive relations are conservative; empty remains unknown.
+        return result.rows.length > 0 ? true : null;
+      }
+    } catch {
+      return null;
+    }
     const dbPath = gitcrawlDbPath(repo);
     if (dbPath) {
       const source = detectGitcrawlClusterSource(dbPath);
@@ -742,10 +760,14 @@ export function createRelatedContext({
         ),
       );
       if (!Array.isArray(response.items)) return null;
-      return response.items.map(asRecord).some((candidate) => {
+      const related = response.items.map(asRecord).some((candidate) => {
         const number = candidate.number;
         return typeof number === "number" && number !== item.number && !candidate.pull_request;
       });
+      // A search that timed out server-side can omit the match; only a
+      // complete result proves there is no related issue.
+      if (!related && response.incomplete_results === true) return null;
+      return related;
     } catch (error) {
       if (error instanceof GitHubRuntimeBudgetError) throw error;
       return null;
@@ -788,6 +810,104 @@ export function createRelatedContext({
     pullRequest?: unknown;
     pullReviewComments?: unknown[];
   }): unknown[] {
+    assertGitcrawlSynchronousContextSupported();
+    return buildRelatedItemsContext(options, compactRelatedGitcrawlItems);
+  }
+
+  async function prepareReviewRelations(item: Item) {
+    const service = configuredGitcrawlClusterService();
+    if (!service) return { relatedItemsContext, referencingMergedPullRequestsForIssue };
+    return prepareServiceRelations(item, service);
+  }
+
+  async function prepareServiceRelations(
+    item: Item,
+    service: GitcrawlClusterServiceConfig,
+    snapshotId?: string,
+  ) {
+    const repository = targetRepo().toLowerCase();
+    if (item.repo.toLowerCase() !== repository) {
+      throw new Error("Gitcrawl cluster context repository does not match the item");
+    }
+    const result =
+      item.kind === "issue"
+        ? await readGitcrawlClusterService(service, repository, item.number, snapshotId)
+        : null;
+    const candidates =
+      result?.rows.map((row) => ({
+        mentionedIn: ["gitcrawl cluster"],
+        gitcrawlCluster: {
+          id: row.clusterId,
+          source: "service",
+          memberCount: row.memberCount,
+          representative: row.representative,
+          snapshotId: result.snapshotId,
+          capturedAt: result.capturedAt,
+          scopeStatus: result.scopeStatus,
+          structuralComplete: result.structuralComplete,
+          sourceThrough: result.sourceThrough,
+          sourceObservedAt: result.sourceObservedAt,
+          analysisSourceThrough: result.analysisSourceThrough,
+          analysisSourceObservedAt: result.analysisSourceObservedAt,
+        },
+        gitcrawlThread: {
+          number: row.number,
+          kind: row.kind,
+          state: row.state,
+          title: row.title,
+          updatedAt: row.updatedAt,
+          labels: row.labels,
+          body: redactCredentialUriUserinfo(truncateText(row.body, 800)),
+        },
+      })) ?? [];
+    return {
+      snapshotId: result?.snapshotId,
+      referencingMergedPullRequestsForIssue,
+      relatedItemsContext: (options: Parameters<typeof relatedItemsContext>[0]) => {
+        if (
+          targetRepo().toLowerCase() !== repository ||
+          options.item.repo.toLowerCase() !== repository ||
+          options.item.kind !== item.kind ||
+          options.item.number !== item.number
+        ) {
+          throw new GitcrawlContextNotPreparedError();
+        }
+        return buildRelatedItemsContext(options, (_item, seen) =>
+          candidates.filter((row) => !seen.has(row.gitcrawlThread.number)),
+        );
+      },
+    };
+  }
+
+  function createApplyRelations() {
+    const service = configuredGitcrawlClusterService();
+    if (!service) return null;
+    const repository = targetRepo().toLowerCase();
+    const prepared = new Map<string, Awaited<ReturnType<typeof prepareServiceRelations>>>();
+    let snapshotId: string | undefined;
+    const key = (item: Item) => `${item.repo.toLowerCase()}:${item.kind}:${item.number}`;
+    return {
+      async prepare(item: Item): Promise<void> {
+        if (prepared.has(key(item))) return;
+        const relations = await prepareServiceRelations(item, service, snapshotId);
+        snapshotId ??= relations.snapshotId;
+        prepared.set(key(item), relations);
+      },
+      referencingMergedPullRequestsForIssue,
+      relatedItemsContext(options: Parameters<typeof relatedItemsContext>[0]): unknown[] {
+        const relations = prepared.get(key(options.item));
+        if (!relations || targetRepo().toLowerCase() !== repository) {
+          throw new GitcrawlContextNotPreparedError();
+        }
+        return relations.relatedItemsContext(options);
+      },
+    };
+  }
+
+  function buildRelatedItemsContext(
+    options: Parameters<typeof relatedItemsContext>[0],
+    gitcrawlItems: typeof compactRelatedGitcrawlItems,
+  ): unknown[] {
     const mentions = collectRelatedMentions(options);
     const explicitRelated = compactRelatedItems(
       [...mentions.entries()].sort(([left], [right]) => left - right).slice(0, 10),
@@ -799,7 +919,7 @@ export function createRelatedContext({
       appendUniqueRelatedItems(related, seen, compactLocalRelatedTitleItems(options.item, seen));
     }
     if (related.length < RELATED_ITEMS_LIMIT) {
-      appendUniqueRelatedItems(related, seen, compactRelatedGitcrawlItems(options.item, seen));
+      appendUniqueRelatedItems(related, seen, gitcrawlItems(options.item, seen));
     }
     if (related.length < RELATED_ITEMS_LIMIT) {
       appendUniqueRelatedItems(
@@ -820,6 +940,8 @@ export function createRelatedContext({
     quoteGitHubSearchTerm,
     referencingMergedPullRequestsForIssue,
     relatedItemsContext,
+    prepareReviewRelations,
+    createApplyRelations,
     structuralExternalRelationSensitivity,
   };
 }

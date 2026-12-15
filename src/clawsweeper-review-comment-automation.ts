@@ -7,11 +7,11 @@ import type {
   PullRequestReviewReadiness,
 } from "./clawsweeper-types.js";
 import { parseIsoMs } from "./iso-time.js";
-import { frontMatterStringArray, frontMatterValue } from "./report-front-matter.js";
+import { frontMatterValue } from "./report-front-matter.js";
 import { pullHeadShaFromReport } from "./clawsweeper-record-metadata.js";
 import { pullRequestReviewReadinessFromReport } from "./clawsweeper-report-comment-helpers.js";
-import { realBehaviorProofBlocksMerge } from "./clawsweeper-orchestration-foundation.js";
-import { AUTOFIX_LABEL, AUTOMERGE_LABEL } from "./repair/exact-review-guard-labels.js";
+import { reportRealBehaviorProofPolicy } from "./clawsweeper-proof-policy.js";
+import { nextStepAssessments } from "./clawsweeper-next-step.js";
 
 function canonicalReviewTimestamp(value: string | undefined): string | null {
   const parsed = parseIsoMs(value);
@@ -126,7 +126,7 @@ export function reviewAutomationMarkersFromReport(
       ? 0
       : reviewed.reviewFindings.length;
   const needsHumanVerdict = (hold: NeedsHumanHold): string =>
-    `<!-- clawsweeper-verdict:needs-human ${baseAttrs} hold=${hold} findings=${findingCount} -->`;
+    `<!-- clawsweeper-verdict:${decision === "keep_open" && nextStepAssessments(reviewed.nextStep).some((step) => step.kind === "author_hold") ? "human-review" : "needs-human"} ${baseAttrs} hold=${hold} findings=${findingCount} -->`;
   if (reviewReadiness.normalizationFailed) {
     return withReviewState(needsHumanVerdict("normalization_failed"));
   }
@@ -143,7 +143,6 @@ export function reviewAutomationMarkersFromReport(
   if (!hasDurableReviewIdentity) return humanReviewMarkers("review_identity");
   // A maintainer opt-in can waive a hold only when that hold is the one Before-merge item.
   // Security attention is never waivable.
-  const onlyBlocker = reviewReadiness.items.length === 1;
   if (reviewed.maintainerDecision?.required) {
     // The decision is not a Before-merge item, so it is the only hold when the
     // checklist is empty.
@@ -155,18 +154,15 @@ export function reviewAutomationMarkersFromReport(
   if (frontMatterValue(markdown, "review_status") === "failed") {
     return humanReviewMarkers("review_failed");
   }
-  const hasRealBehaviorProofBlocker = realBehaviorProofBlocksMerge(markdown);
   if (securityNeedsAttention) return humanReviewMarkers("security");
-  if (hasRealBehaviorProofBlocker) {
-    return withReviewState(needsHumanVerdict(onlyBlocker ? "proof" : "blocked"));
+  const proof = reportRealBehaviorProofPolicy(markdown);
+  if (proof.blocksMerge) {
+    const onlyProofBlocker = proof.proofBlocksMerge && reviewReadiness.items.length === 1;
+    return withReviewState(needsHumanVerdict(onlyProofBlocker ? "proof" : "blocked"));
   }
   if (decision === "keep_open") {
     if (reviewReadiness.state === "ready") {
-      return withReviewState(
-        repairLoopPassModeFromReport(markdown)
-          ? `<!-- clawsweeper-verdict:pass ${baseAttrs} -->`
-          : needsHumanVerdict("not_opted_in"),
-      );
+      return withReviewState(`<!-- clawsweeper-verdict:pass ${baseAttrs} -->`);
     }
     if (reviewReadiness.state === "needs-changes") {
       return withReviewState(`<!-- clawsweeper-verdict:needs-changes ${baseAttrs} -->`);
@@ -183,16 +179,4 @@ export function reviewAutomationMarkersFromReport(
     );
   }
   return withReviewState(needsHumanVerdict("undecided"));
-}
-
-/** Read historical opt-in labels only to preserve existing report presentation. */
-export function repairLoopPassModeFromReport(markdown: string): "" | "autofix" | "automerge" {
-  const labels = frontMatterStringArray(markdown, "labels");
-  if (
-    (!labels.includes(AUTOMERGE_LABEL) && !labels.includes(AUTOFIX_LABEL)) ||
-    pullRequestReviewReadinessFromReport(markdown).state !== "ready"
-  ) {
-    return "";
-  }
-  return labels.includes(AUTOFIX_LABEL) ? "autofix" : "automerge";
 }

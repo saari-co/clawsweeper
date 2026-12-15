@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { devNull } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
-import { readReviewGit, reviewMergeBase } from "./pr-review-evidence.js";
+import { readReviewGit, reviewMergeBase, safeReviewPath } from "./pr-review-evidence.js";
 import { AgentInputScanError, MAX_SCAN_BYTES } from "./agent-input-scan.js";
 import {
   ReviewSourcePreparationError,
@@ -413,9 +413,16 @@ function reviewTreeMatchesCommit({ targetDir, sha }: { targetDir: string; sha: s
   return checkedReviewGit(status, "review_git_inspection_failed").trim() === "";
 }
 
-function reviewTreeBudgetError(headSha: string, detail: string): ReviewSourcePreparationError {
+// Runner capacity can change between attempts; a head tree over a fixed limit cannot.
+// openclaw/clawgrit-reports#26 (an 18 GB projected checkout) was retried 32 times in
+// three hours as review_checkout_unavailable before its retries were exhausted.
+function reviewTreeBudgetError(
+  headSha: string,
+  detail: string,
+  reason: "review_checkout_unavailable" | "source_incompatible" = "review_checkout_unavailable",
+): ReviewSourcePreparationError {
   const error = new ReviewSourcePreparationError(
-    "review_checkout_unavailable",
+    reason,
     `Review checkout exceeds its private workspace budget: ${detail}.`,
   );
   error.reviewedHeadSha = headSha;
@@ -556,6 +563,7 @@ function reviewTreeMetadata(
     throw reviewTreeBudgetError(
       headSha,
       `${paths.length} tracked paths exceed the ${REVIEW_TREE_MAX_FILES}-file limit`,
+      "source_incompatible",
     );
   }
 
@@ -986,6 +994,7 @@ export function materializePullRequestReviewTree({
     throw reviewTreeBudgetError(
       headSha,
       `${metadata.paths.length} tracked paths exceed the ${REVIEW_TREE_MAX_FILES}-file limit`,
+      "source_incompatible",
     );
   }
   const projectedBytes = metadata.blobBytes * BigInt(REVIEW_TREE_WORKING_COPY_EXPANSION_FACTOR);
@@ -993,6 +1002,7 @@ export function materializePullRequestReviewTree({
     throw reviewTreeBudgetError(
       headSha,
       `${projectedBytes} conservatively projected bytes exceed the ${REVIEW_TREE_MAX_BYTES}-byte limit`,
+      "source_incompatible",
     );
   }
   const acquisitionBytes = (metadata.missingBlobs ?? []).reduce(
@@ -1128,7 +1138,7 @@ export function hydratePullRequestReviewBlobs({
       [match[1]!, match[3]!],
       [match[2]!, match[4]!],
     ]) {
-      // Gitlinks are not blobs; the scanner still refuses changed gitlinks.
+      // Gitlinks are not blobs; the scanner checks pointer updates separately.
       if (mode === "000000" || mode === "160000") continue;
       if (!["100644", "100755", "120000"].includes(mode!)) {
         throw new AgentInputScanError("unsupported_content");
@@ -1269,14 +1279,22 @@ function throwBlobMetadataUnavailable(): never {
   );
 }
 
-export function githubReviewTreeBlobSizes({
+// One aliased GraphQL query reads at most this many blob sizes.
+export const REVIEW_BLOB_SIZE_BATCH = 100;
+
+/**
+ * Reads the size of exactly the blobs a review checkout lacks. A recursive tree
+ * listing cannot serve this: GitHub truncates it once a repository's tree passes
+ * its response limit, and openclaw/openclaw crossed that limit.
+ */
+export function githubReviewBlobSizes({
   repository,
-  headSha,
+  objectIds,
   request,
 }: {
   repository: string;
-  headSha: string;
-  request: (path: string) => unknown;
+  objectIds: readonly string[];
+  request: (query: string) => unknown;
 }): ReadonlyMap<string, number> {
   const match = repository.match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/);
   if (
@@ -1285,55 +1303,41 @@ export function githubReviewTreeBlobSizes({
     match[1] === ".." ||
     match[2] === "." ||
     match[2] === ".." ||
-    !GIT_OBJECT_ID.test(headSha)
+    objectIds.length > REVIEW_TREE_MAX_FILES ||
+    objectIds.some((objectId) => !GIT_OBJECT_ID.test(objectId))
   ) {
-    throw new Error("invalid bounded review tree metadata request");
-  }
-  const response = request(`repos/${match[1]}/${match[2]}/git/trees/${headSha}?recursive=1`) as {
-    truncated?: unknown;
-    tree?: unknown;
-  };
-  if (response.truncated !== false || !Array.isArray(response.tree)) {
-    throw new Error("incomplete bounded review tree metadata response");
-  }
-  if (response.tree.length > REVIEW_TREE_MAX_FILES) {
-    throw new Error("bounded review tree metadata response exceeded its entry limit");
+    throw new Error("invalid bounded review blob metadata request");
   }
   const sizes = new Map<string, number>();
-  for (const value of response.tree) {
-    if (!value || typeof value !== "object") {
-      throw new Error("invalid bounded review tree metadata entry");
+  const unique = [...new Set(objectIds)];
+  for (let offset = 0; offset < unique.length; offset += REVIEW_BLOB_SIZE_BATCH) {
+    const batch = unique.slice(offset, offset + REVIEW_BLOB_SIZE_BATCH);
+    // Owner, name and object IDs are validated above; nothing else is interpolated.
+    const fields = batch
+      .map(
+        (objectId, index) =>
+          `b${index}: object(oid: "${objectId}") { ... on Blob { oid byteSize } }`,
+      )
+      .join(" ");
+    const response = request(
+      `query { repository(owner: "${match[1]}", name: "${match[2]}") { ${fields} } }`,
+    ) as Record<string, unknown> | null;
+    if (!response || typeof response !== "object") {
+      throw new Error("incomplete bounded review blob metadata response");
     }
-    const entry = value as { type?: unknown; sha?: unknown; size?: unknown };
-    if (entry.type !== "blob") continue;
-    if (
-      typeof entry.sha !== "string" ||
-      !GIT_OBJECT_ID.test(entry.sha) ||
-      typeof entry.size !== "number" ||
-      !Number.isSafeInteger(entry.size) ||
-      entry.size < 0
-    ) {
-      throw new Error("invalid bounded review tree blob metadata");
-    }
-    sizes.set(entry.sha, entry.size);
+    batch.forEach((objectId, index) => {
+      const entry = response[`b${index}`] as { oid?: unknown; byteSize?: unknown } | null;
+      if (entry === null || entry === undefined) return;
+      if (
+        entry.oid !== objectId ||
+        typeof entry.byteSize !== "number" ||
+        !Number.isSafeInteger(entry.byteSize) ||
+        entry.byteSize < 0
+      ) {
+        throw new Error("invalid bounded review blob metadata");
+      }
+      sizes.set(objectId, entry.byteSize);
+    });
   }
   return sizes;
-}
-
-function safeReviewPath(value: unknown): string | null {
-  if (typeof value !== "string" || !value || value.length > 4096) return null;
-  if (value.startsWith("/") || /^[A-Za-z]:/.test(value) || value.includes("\\")) {
-    return null;
-  }
-  for (let index = 0; index < value.length; index += 1) {
-    const code = value.charCodeAt(index);
-    if (code < 32 || code === 127) return null;
-  }
-  const parts = value.split("/");
-  if (
-    parts.some((part) => !part || part === "." || part === ".." || part.toLowerCase() === ".git")
-  ) {
-    return null;
-  }
-  return value;
 }

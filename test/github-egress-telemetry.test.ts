@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { githubTest as test, installGhFixture } from "./github-runtime-fixture.ts";
+import { githubTest as test, installStaticGhFixture } from "./github-runtime-fixture.ts";
 import YAML from "yaml";
 
 import { ExactReviewQueue } from "../dashboard/exact-review-queue.ts";
@@ -275,6 +275,7 @@ test("descriptor exposes only closed method, operation, and route dimensions", (
       ["/repos/o/r/commits/secret/pulls", "commit_pulls"],
       ["/repos/o/r/actions/runs", "actions_runs"],
       ["/repos/o/r/actions/runs/42/jobs", "actions_run_jobs"],
+      ["/repos/o/r/actions/runs/42/attempts/2/jobs", "actions_run_jobs"],
     ].map(([route, expected]) => [githubEgressRouteTemplate(route!), expected]),
     [
       ["graphql", "graphql"],
@@ -294,6 +295,7 @@ test("descriptor exposes only closed method, operation, and route dimensions", (
       ["commit_check_runs", "commit_check_runs"],
       ["commit_pulls", "commit_pulls"],
       ["actions_runs", "actions_runs"],
+      ["actions_run_jobs", "actions_run_jobs"],
       ["actions_run_jobs", "actions_run_jobs"],
     ],
   );
@@ -340,7 +342,7 @@ test("wire evidence completes high-level gh invocations without leaking their ar
 });
 
 test("runtime attribution follows the selected credential instead of throttle text", (t) => {
-  const fixture = installGhFixture(t, 'process.stdout.write("{}");');
+  const fixture = installStaticGhFixture(t, {});
   const keys = [
     "CLAWSWEEPER_GITHUB_EGRESS_METRICS_PATH",
     "CLAWSWEEPER_GITHUB_STAGE",
@@ -820,6 +822,11 @@ test("signed upload, SQLite restart, retention, cardinality, and public privacy 
     const truncatedHour = highCardinalityStore.publicObservability(1, NOW);
     assert.equal(truncatedHour?.rows.length, 2_000);
     assert.equal(truncatedHour?.completeness.rows_truncated, true);
+    // Truncation drops the oldest buckets, so the newest observation survives.
+    assert.equal(
+      truncatedHour?.rows.at(-1)?.bucket_start,
+      new Date(Math.floor((NOW - 10 * 60 * 1_000) / 300_000) * 300_000).toISOString(),
+    );
     assert.equal(truncatedHour?.completeness.query_complete, false);
     const completeQuarterHour = highCardinalityStore.publicObservability(0.25, NOW);
     assert.equal(completeQuarterHour?.rows.length, 1);

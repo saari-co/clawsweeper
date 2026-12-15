@@ -8,6 +8,7 @@ import { TRUFFLEHOG_VERSION } from "../dist/review-tool-bootstrap.js";
 
 export function writeFakeScanner(bin: string, body = ""): void {
   mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, "package.json"), JSON.stringify({ type: "commonjs" }));
   if (process.platform === "win32") {
     if (body) throw new Error("The native Windows scanner fixture supports only the empty body");
     const source = join(bin, "scanner.cs");
@@ -26,7 +27,7 @@ public class Scanner {
         return 0;
       }
       if (args.Length != 8 || args[0] != "filesystem") throw new Exception("Unexpected scanner arguments");
-      foreach (string flag in new[] { "--results=verified,unknown", "--fail", "--fail-on-scan-errors", "--no-update", "--json", "--no-color" })
+      foreach (string flag in new[] { "--results=verified,unknown,unverified", "--fail", "--fail-on-scan-errors", "--no-update", "--json", "--no-color" })
         if (Array.IndexOf(args, flag) < 0) throw new Exception("Missing scanner flag: " + flag);
       string directory = args[1];
       if (!Directory.Exists(directory) || (File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0)
@@ -72,6 +73,42 @@ Add-Type -Path $Source -OutputAssembly $Output -OutputType ConsoleApplication
     );
     return;
   }
+  if (!body) {
+    // The empty-result scanner is used twice before a model can produce any
+    // output. Validate the real staging directory without booting four JS VMs.
+    const mode = process.platform === "darwin" ? "stat -f %Lp" : "stat -c %a";
+    writeFileSync(
+      join(bin, "trufflehog"),
+      `#!/bin/sh
+set -eu
+[ -z "\${OPENAI_API_KEY+x}\${GH_TOKEN+x}\${CODEX_HOME+x}\${NODE_OPTIONS+x}\${GIT_CONFIG_COUNT+x}" ]
+if [ "$#" -eq 1 ] && [ "$1" = --version ]; then
+  echo 'trufflehog ${TRUFFLEHOG_VERSION}'
+  exit 0
+fi
+[ "$1" = filesystem ]
+dir=$2
+shift 2
+for expected in --results=verified,unknown,unverified --fail --fail-on-scan-errors --no-update --json --no-color; do
+  found=false
+  for arg in "$@"; do
+    if [ "$arg" = "$expected" ]; then found=true; break; fi
+  done
+  "$found"
+done
+[ -d "$dir" ] && [ ! -L "$dir" ] || exit 1
+[ "$(${mode} "$dir")" = 700 ]
+for file in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+  [ -e "$file" ] || [ -L "$file" ] || continue
+  [ -f "$file" ] && [ ! -L "$file" ] || exit 1
+  [ "$(${mode} "$file")" = 600 ]
+  cat "$file" > /dev/null
+done
+`,
+      { mode: 0o755 },
+    );
+    return;
+  }
   writeFileSync(
     join(bin, "trufflehog"),
     `#!${process.execPath}
@@ -85,7 +122,7 @@ if (args.length === 1 && args[0] === '--version') {
   process.exit(0);
 }
 assert.equal(args[0], 'filesystem');
-for (const flag of ['--results=verified,unknown', '--fail', '--fail-on-scan-errors', '--no-update', '--json', '--no-color']) assert.ok(args.includes(flag));
+for (const flag of ['--results=verified,unknown,unverified', '--fail', '--fail-on-scan-errors', '--no-update', '--json', '--no-color']) assert.ok(args.includes(flag));
 const inputDir = args[1];
 assert.ok(fs.lstatSync(inputDir).isDirectory());
 if (process.platform !== 'win32') assert.equal(fs.statSync(inputDir).mode & 0o777, 0o700);

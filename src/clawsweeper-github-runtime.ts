@@ -35,13 +35,11 @@ import {
 } from "./github-etag-read-broker.js";
 import { recordGithubEgressBrokerEvent } from "./github-egress-observer.js";
 import { rawGitHubJsonRead } from "./github-raw-json-read.js";
-import {
-  activeGitHubRateLimitCircuit,
-  GitHubRateLimitCircuitError,
-} from "./github-rate-limit-circuit.js";
+import { activeGitHubRateLimitCircuit } from "./github-rate-limit-circuit.js";
 import {
   GitHubRateLimitError,
   githubCredentialScopeForToken,
+  ghCommandError,
   ghRetryKind,
   type GitHubCredentialScope,
 } from "./github-retry.js";
@@ -166,7 +164,10 @@ function githubRuntimeRemainingMs(nowMs = Date.now()): number | null {
   const budget = gitHubRunState().budget;
   if (!budget || budget.maxRuntimeMs <= 0) return null;
   return (
-    budget.maxRuntimeMs - (nowMs - budget.startedAtMs) - GITHUB_RUNTIME_REPORT_FLUSH_RESERVE_MS
+    budget.maxRuntimeMs -
+    (nowMs - budget.startedAtMs) -
+    GITHUB_RUNTIME_REPORT_FLUSH_RESERVE_MS -
+    (budget.leaseCleanupReserveMs ?? 0)
   );
 }
 
@@ -451,7 +452,8 @@ export function githubRateLimitError(
   deadlineAt?: number,
 ): GitHubRateLimitError {
   gitHubRunState();
-  if (cause instanceof GitHubRateLimitCircuitError) return cause;
+  // A nested mutation guard has already recorded the scope of its failed read.
+  if (cause instanceof GitHubRateLimitError) return cause;
   const scope = githubRequestScope(args, overrides);
   const prepared = preparedGitHubEnv(args, overrides) ?? overrides;
   const token =
@@ -843,11 +845,7 @@ function ghIncludedRequest(
     recordGitHubRequest(args, scope, "success");
     return parsed;
   }
-  const error = new Error(
-    [`Command failed: gh ${args.join(" ")}`, String(result.stderr || "").trim()]
-      .filter(Boolean)
-      .join("\n"),
-  );
+  const error = ghCommandError(result);
   const retryKind = ghRetryKind(error);
   if (retryKind !== "throttle") {
     recordGitHubRequest(args, scope, retryKind === "transient" ? "transient" : "error");
@@ -1002,10 +1000,7 @@ export function ghOnce(args: string[], timeoutMs: number): string {
     throw result.error;
   }
   if (result.status !== 0) {
-    const stderr = typeof result.stderr === "string" ? result.stderr.trim() : "";
-    throw new Error(
-      [`Command failed: gh ${resolvedArgs.join(" ")}`, stderr].filter(Boolean).join("\n"),
-    );
+    throw ghCommandError(result);
   }
   return (result.stdout ?? "").trim();
 }

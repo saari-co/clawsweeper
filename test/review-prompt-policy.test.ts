@@ -18,6 +18,7 @@ import {
   prepareMediaProofArtifactsForTest,
   proofMediaUrlsFromContextForTest,
   proofVideoUrlsFromContextForTest,
+  reviewDecisionSchemaText,
   reviewPromptForTest,
 } from "../dist/clawsweeper.js";
 import {
@@ -40,17 +41,32 @@ import {
   mediaFixtureUrls,
 } from "./primary-body-fixture.ts";
 
+test("PR review scopes upgrade proof to changes in stored data or its format", () => {
+  const prompt = reviewPrompt("pull_request");
+  assert.match(prompt, /Use `not_applicable` for ordinary writes under the existing contract/);
+  assert.match(
+    prompt,
+    /read-only diagnostic with `dataModelCompatibility: not_applicable`[^\n]+Omit release provenance and upgrade steps/,
+  );
+  assert.doesNotMatch(
+    prompt,
+    /need fresh-install and upgrade evidence|Doctor, or a protocol need an upgrade run/,
+  );
+});
+
 test("review prompt and generation schema deliver explicit next-step presentation intent", () => {
-  const schema = JSON.parse(readFileSync("schema/clawsweeper-decision.schema.json", "utf8"));
+  const schema = JSON.parse(reviewDecisionSchemaText("pull_request"));
   assert.ok(schema.required.includes("nextStep"));
-  const [none, required] = schema.properties.nextStep.anyOf;
+  const [none, required, list] = schema.properties.nextStep.anyOf;
   for (const branch of [none, required]) {
     assert.equal(branch.additionalProperties, false);
     assert.deepEqual(branch.required, ["kind", "text"]);
   }
   assert.deepEqual(none.properties.kind.enum, ["none"]);
   assert.deepEqual(none.properties.text.enum, [""]);
-  assert.deepEqual(required.properties.kind.enum, ["required", "maintainer"]);
+  assert.deepEqual(required.properties.kind.enum, ["required", "maintainer", "author_hold"]);
+  assert.deepEqual(list, { type: "array", minItems: 1, items: required });
+  assert.equal(JSON.parse(reviewDecisionSchemaText("issue")).properties.nextStep, undefined);
   const pattern = new RegExp(required.properties.text.pattern);
   for (const text of ["", " ", "\n", " Owner approval.", "Owner approval. "])
     assert.equal(pattern.test(text), false);
@@ -197,6 +213,7 @@ test("runtime prompt renders only the applicable PR review instructions", () => 
   };
   const git = { mainSha: "abc123", latestRelease: null };
   const firstReview = reviewPromptForTest(item({ kind: "pull_request" }), context, git);
+  assert.doesNotMatch(firstReview, /exempt from the contributor proof requirement/);
   assert.match(firstReview, /For this external PR, real-behavior proof gates merge/);
   assert.doesNotMatch(firstReview, /This PR is maintainer-authored|Re-review: when the context/);
   assert.match(firstReview, /Authority chain, inside the existing outputs/);
@@ -210,6 +227,7 @@ test("runtime prompt renders only the applicable PR review instructions", () => 
     git,
   );
   assert.match(followUp, /This PR is maintainer-authored/);
+  assert.match(followUp, /exempt from the contributor proof requirement/);
   assert.match(followUp, /Re-review: when the context/);
   assert.doesNotMatch(followUp, /For this external PR, real-behavior proof gates merge/);
   assert.doesNotMatch(followUp, /<!-- \/?review-section/);
@@ -226,6 +244,7 @@ test("runtime prompt renders only the applicable PR review instructions", () => 
     git,
   );
   assert.doesNotMatch(botReview, /For this external PR, real-behavior proof gates merge/);
+  assert.match(botReview, /exempt from the contributor proof requirement/);
   assert.match(botReview, /Authority chain, inside the existing outputs/);
 });
 

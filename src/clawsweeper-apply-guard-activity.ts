@@ -17,6 +17,7 @@ import { asRecord, login, nonBlankStringOrUndefined } from "./value-coerce.js";
 import { isOlderThanDays } from "./iso-time.js";
 import { reportReviewDecision } from "./report-review-decision.js";
 import { githubHumanContentEditTimes } from "./github-content-edits.js";
+import { readCommitChecks } from "./github-commit-checks.js";
 
 export function maintainerAssociatedEntries(entries: readonly unknown[]): unknown[] {
   return entries.filter((entry) =>
@@ -235,7 +236,7 @@ function githubContentsPath(path: string): string {
 }
 
 export function authorPrBudgetSignalBlockReason(markdown: string): string | null {
-  const { realBehaviorProof: proof, prRating: rating } = reportReviewDecision(markdown);
+  const { hostProof: proof, prRating: rating } = reportReviewDecision(markdown);
   if (
     ["S", "A", "B"].includes(rating.overallTier) &&
     ["sufficient", "override"].includes(proof.status)
@@ -394,13 +395,60 @@ export function createApplyGuardActivity({ ghJson, ghPaged, targetRepo }: GuardR
     }
     return null;
   }
+  // Only force-push events matter here. The REST timeline returns every
+  // event (megabytes on a busy PR), so read just this type over GraphQL.
+  function headRefForcePushedEvents(number: number): unknown[] {
+    const [owner, name] = targetRepo().split("/");
+    const events: unknown[] = [];
+    let before: string | null = null;
+    for (let page = 0; page < 10; page += 1) {
+      const connection = asRecord(
+        asRecord(
+          asRecord(
+            asRecord(
+              ghJson<unknown>([
+                "api",
+                "graphql",
+                "-f",
+                `owner=${owner}`,
+                "-f",
+                `name=${name}`,
+                "-F",
+                `number=${number}`,
+                ...(before ? ["-f", `before=${before}`] : []),
+                "-f",
+                "query=query($owner:String!,$name:String!,$number:Int!,$before:String){repository(owner:$owner,name:$name){pullRequest(number:$number){timelineItems(itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT],last:100,before:$before){nodes{...on HeadRefForcePushedEvent{createdAt afterCommit{oid}}} pageInfo{hasPreviousPage startCursor}}}}}",
+              ]),
+            ).data,
+          ).repository,
+        ).pullRequest,
+      ).timelineItems;
+      const connectionRecord = asRecord(connection);
+      if (!Array.isArray(connectionRecord.nodes)) {
+        throw new Error(`force-push timeline unavailable for #${number}`);
+      }
+      for (const node of connectionRecord.nodes) {
+        const record = asRecord(node);
+        events.push({
+          event: "head_ref_force_pushed",
+          commit_id: asRecord(record.afterCommit).oid,
+          created_at: record.createdAt,
+        });
+      }
+      const pageInfo = asRecord(connectionRecord.pageInfo);
+      if (pageInfo.hasPreviousPage !== true) return events;
+      before = nonBlankStringOrUndefined(pageInfo.startCursor) ?? null;
+      if (!before) break;
+    }
+    throw new Error(`force-push timeline for #${number} exceeds the read bound`);
+  }
   function pullRequestHeadActivity(
     number: number,
     pull: {
       created_at?: string;
       head?: { ref?: string; repo?: { full_name?: string; id?: unknown }; sha?: string };
     },
-    timeline = ghPaged<unknown>(`repos/${targetRepo()}/issues/${number}/timeline`),
+    timeline: readonly unknown[] | null = null,
   ): Pick<PullRequestLiveActivity, "headSha" | "headActivityAtMs"> {
     const headSha = typeof pull.head?.sha === "string" ? pull.head.sha : "";
     let headActivityAtMs: number | null = null;
@@ -439,7 +487,7 @@ export function createApplyGuardActivity({ ghJson, ghPaged, targetRepo }: GuardR
           observe(record.created_at);
         }
       }
-      for (const event of timeline) {
+      for (const event of timeline ?? headRefForcePushedEvents(number)) {
         const record = asRecord(event);
         const commitId =
           nonBlankStringOrUndefined(record.commitId) ?? nonBlankStringOrUndefined(record.commit_id);
@@ -483,18 +531,20 @@ export function createApplyGuardActivity({ ghJson, ghPaged, targetRepo }: GuardR
       }
     };
     if (headSha) {
-      const combined = ghJson<{ state?: string; statuses?: unknown[] }>([
-        "api",
-        `repos/${targetRepo()}/commits/${headSha}/status`,
-      ]);
-      if (combined.state === "failure" || combined.state === "error") headChecksFailing = true;
-      for (const status of combined.statuses ?? []) observeStatusActivity(status);
-      const checks = ghJson<{ check_runs?: unknown[] }>([
-        "api",
-        `repos/${targetRepo()}/commits/${headSha}/check-runs?per_page=100`,
-      ]);
-      for (const run of checks.check_runs ?? []) {
-        const record = asRecord(run);
+      // Every check run counts: a recent run on a later page is still activity.
+      const checks = readCommitChecks({
+        repository: targetRepo(),
+        sha: headSha,
+        readPages: (paths) => paths.map((path) => ghJson<unknown>(["api", path])),
+      });
+      if (!checks.complete) {
+        throw new Error("current-head check runs and statuses are incomplete");
+      }
+      if (checks.combinedState === "failure" || checks.combinedState === "error") {
+        headChecksFailing = true;
+      }
+      for (const status of checks.statuses) observeStatusActivity(status);
+      for (const record of checks.checkRuns) {
         observeStatusActivity(record);
         if (
           typeof record.conclusion === "string" &&

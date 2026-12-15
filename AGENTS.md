@@ -20,6 +20,14 @@ that state as clean review. This owner-selected policy overrides imported or
 shared review-completion waiting requirements for this repository only, while
 retaining CI, other task gates, finding disclosure, and human merge authority.
 
+## Design
+
+- Do not extract single-use helpers preemptively. Inline the logic at the call site unless the helper is reused, hides a genuinely complex boundary, or has a clear independent name that improves the caller.
+- Before adding complexity for a speculative or vanishingly unlikely race or security edge case, explain the concrete failure mode, likelihood, and complexity cost to the user and get their buy-in. Do not silently expand scope for theoretical robustness.
+- A review prompt never demands proof for a speculative race. At most, it asks the author to state the failure mode and its likelihood.
+- For a new rule here or in `prompts/`, cite the motivating incident (a PR, issue or commit) in the PR description, not in the rule. The rule must pass the deletion test: without it, a senior engineer does the wrong thing.
+- A rule has no "unless security, data or money" exception, and a rule added here deletes its copies in the prompts in the same PR.
+
 ## Structure
 
 - Main code: `src/clawsweeper.ts`.
@@ -31,6 +39,7 @@ retaining CI, other task gates, finding disclosure, and human merge authority.
 - Workflow: `.github/workflows/sweep.yml`.
 - Vision and product boundaries: `VISION.md`.
 - Explainer: `README.md`; state/dashboard repo: `../clawsweeper-state`.
+- Crabbox proof policy and generated skill ownership: `docs/crabbox-proof.md`.
 - Changelog: one-bullet fragments in `changelog.d/`, stitched into
   `CHANGELOG.md` at release time; see
   [`changelog.d/README.md`](changelog.d/README.md).
@@ -54,13 +63,15 @@ not split reports into issue/PR subtrees.
 - Maintainer-authored items and items labeled `maintainer` created from
   2026-10-15 03:50 UTC are reviewed like everyone else's: a PR gets its one
   automatic review. Older maintainer items need an explicit `@clawsweeper review`
-  request.
+  request for their first review. Once an older issue has a verified completed
+  review, it can return on the ordinary issue schedule for record/comment-only
+  publication. Older maintainer PRs remain request-only.
   Finish the work and validation first; request review only when it is needed.
   Agents must not request reviews automatically or repeat a queued/running request.
   An explicit review request stays open while the queue requeues its own review
   after source drift, in place or from the publisher still holding the request's
   publication; that retry continues the request. A finished or replaced
-  request, later changes after the answer, and scheduled passes need a new
+  request, later PR changes after the answer, and scheduled PR passes need a new
   request.
 - Apply lane mutates GitHub by syncing the durable Codex review comment and then
   closing only unchanged, high-confidence proposals.
@@ -103,7 +114,9 @@ not split reports into issue/PR subtrees.
   the maintainer-approved metadata-only `oversized_pull_request` policy:
   drafts, maintainer authorship, and the `maintainer` label do not exempt that
   reason. Its explicit PR exemption labels, `size: accepted-large`, other
-  protected labels, live freshness checks, and apply gates still apply.
+  protected labels, live freshness checks, and apply gates still apply. The separate
+  scoped stale-PR exception is documented in
+  `docs/stalled-pr-close-policies.md`.
 - Leave canonical OpenClaw Mantis locale PRs open; their generated-PR publisher
   owns freshness and auto-merge. See `docs/target-repositories.md` for identity scope.
 - Snapshot or `updated_at` drift blocks apply unless the only change is the
@@ -124,7 +137,8 @@ not split reports into issue/PR subtrees.
   and working tree; review the merge-base-to-HEAD range, not only the last commit.
   Complete this review before publication, handoff, or landing, including direct
   pushes where otherwise permitted. Early local review is optional feedback and
-  does not replace this final branch review. See `CONTRIBUTING.md` for the command.
+  does not replace this final branch review. Use the shared AutoReview helper:
+  `python3 "$AUTOREVIEW" --engine codex --mode branch --base "$review_base" --max-priority P3 --prompt-file AGENTS.md --prompt-file CONTRIBUTING.md`.
 - Address every accepted or actionable finding and repeat the affected proof and
   review after fixes. A changed head, parent or selected base/range, dirty source,
   post-review hook edits, or changed review evidence, context, or applicable policy

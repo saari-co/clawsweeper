@@ -1523,6 +1523,13 @@ test("hosted pull request verification preserves ingress through a transient fai
     if (url.pathname === "/app/installations/123/access_tokens") {
       return jsonResponse({ token: "target-token" });
     }
+    if (url.pathname === "/repos/openclaw/fs-safe/collaborators/steipete/permission") {
+      return jsonResponse({
+        permission: "write",
+        role_name: "maintain",
+        user: { login: "steipete" },
+      });
+    }
     throw new Error(`unexpected fetch ${url}`);
   };
 
@@ -2800,13 +2807,7 @@ test("hosted pull request receipt fast acks precede verification and stay idempo
     assert.equal(comments.get(597)?.length, 1);
     assert.equal(
       comments.get(597)?.[0]?.body,
-      [
-        "<!-- clawsweeper-pr-ack:opened item=597 -->",
-        "🦞👀",
-        "ClawSweeper picked this up.",
-        "",
-        "Pull request received. I will update this pull request when review starts.",
-      ].join("\n"),
+      "<!-- clawsweeper-pr-ack:opened item=597 -->\n🦞👀\nPull request received.",
     );
     assert.doesNotMatch(comments.get(597)?.[0]?.body || "", /clawsweeper-command-ack:/);
     assert.doesNotMatch(comments.get(597)?.[0]?.body || "", /clawsweeper-review-status:started/);
@@ -3097,18 +3098,19 @@ test("hosted pull request receipts dedupe across opened and ready_for_review", a
     has_issues: true,
   };
   const pullRequestFastAckBody = (itemNumber: number, sourceAction: string) =>
-    [
-      `<!-- clawsweeper-pr-ack:${sourceAction} item=${itemNumber} -->`,
-      "🦞👀",
-      "ClawSweeper picked this up.",
-      "",
-      "Pull request received. I will update this pull request when review starts.",
-    ].join("\n");
+    `<!-- clawsweeper-pr-ack:${sourceAction} item=${itemNumber} -->\n🦞👀\nPull request received.`;
 
   globalThis.fetch = async (input, init) => {
     const url = new URL(String(input));
     if (url.pathname === "/app/installations/123/access_tokens") {
       return jsonResponse({ token: "target-token" });
+    }
+    if (url.pathname === "/repos/openclaw/fs-safe/collaborators/steipete/permission") {
+      return jsonResponse({
+        permission: "write",
+        role_name: "maintain",
+        user: { login: "steipete" },
+      });
     }
     const pullMatch = /^\/repos\/openclaw\/fs-safe\/pulls\/(\d+)$/.exec(url.pathname);
     if (pullMatch) {
@@ -3296,6 +3298,13 @@ test("hosted webhook reuses existing fast ack comments on redelivery", async () 
     if (url.pathname === "/app/installations/123/access_tokens") {
       return jsonResponse({ token: "target-token" });
     }
+    if (url.pathname === "/repos/openclaw/fs-safe/collaborators/steipete/permission") {
+      return jsonResponse({
+        permission: "write",
+        role_name: "maintain",
+        user: { login: "steipete" },
+      });
+    }
     if (url.pathname === "/repos/openclaw/fs-safe/issues/597/comments" && init?.method === "GET") {
       assert.equal(authorization, "Bearer target-token");
       assert.equal(url.searchParams.get("per_page"), "100");
@@ -3418,6 +3427,13 @@ test("hosted webhook coalesces concurrent duplicate fast ack comments", async ()
     }
     if (url.pathname === "/app/installations/123/access_tokens") {
       return jsonResponse({ token: "target-token" });
+    }
+    if (url.pathname === "/repos/openclaw/fs-safe/collaborators/steipete/permission") {
+      return jsonResponse({
+        permission: "write",
+        role_name: "maintain",
+        user: { login: "steipete" },
+      });
     }
     if (url.pathname === "/repos/openclaw/fs-safe/issues/597/comments" && init?.method === "GET") {
       assert.equal(authorization, "Bearer target-token");
@@ -3545,6 +3561,13 @@ test("hosted webhook removes duplicate fast ack comments after concurrent redeli
     if (url.pathname === "/app/installations/123/access_tokens") {
       return jsonResponse({ token: "target-token" });
     }
+    if (url.pathname === "/repos/openclaw/fs-safe/collaborators/steipete/permission") {
+      return jsonResponse({
+        permission: "write",
+        role_name: "maintain",
+        user: { login: "steipete" },
+      });
+    }
     if (url.pathname === "/repos/openclaw/fs-safe/issues/597/comments" && init?.method === "GET") {
       commentLookups += 1;
       if (commentLookups === 1) return jsonResponse([]);
@@ -3663,6 +3686,13 @@ test("hosted webhook schedules post-dispatch fast ack cleanup", async () => {
     }
     if (url.pathname === "/app/installations/123/access_tokens") {
       return jsonResponse({ token: "target-token" });
+    }
+    if (url.pathname === "/repos/openclaw/fs-safe/collaborators/steipete/permission") {
+      return jsonResponse({
+        permission: "write",
+        role_name: "maintain",
+        user: { login: "steipete" },
+      });
     }
     if (url.pathname === "/repos/openclaw/fs-safe/issues/597/comments" && init?.method === "GET") {
       commentLookups += 1;

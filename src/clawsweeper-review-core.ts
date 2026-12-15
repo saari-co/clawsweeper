@@ -6,6 +6,7 @@ import {
   rmSync,
   statSync,
   unlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import {
@@ -15,11 +16,18 @@ import {
   runAgentProcess,
 } from "./agent-runner.js";
 import { AgentInputScanError, type AgentScanSource } from "./agent-input-scan.js";
+import { serializeReviewContext } from "./agent-input-scan-classifier.js";
 import {
   omitReviewedFixtureReferences,
-  serializeReviewContext,
+  usesReviewedFixturePolicy,
 } from "./agent-input-scan-fixtures.js";
 import { stringArg, type Args } from "./clawsweeper-args.js";
+import { closeReasonItemKindError } from "./clawsweeper-close-reasons.js";
+import {
+  CLASSIFICATION_RUBRIC,
+  MODEL_DECISION_DEFAULTS,
+  modelReviewLabelApplies,
+} from "./clawsweeper-policy.js";
 
 import {
   mediaProofRuntimeHints,
@@ -31,14 +39,18 @@ import { buildPullRequestReviewEvidence } from "./pr-review-evidence.js";
 import { reviewHistoryCapability } from "./pr-review-history.js";
 import { PROVENANCE_NOT_RUN } from "./pr-review-provenance.js";
 import { reviewPromptContext } from "./clawsweeper-prompt-context.js";
+import { verifyTestCutSources } from "./review-test-cuts.js";
 import { verifyLikelyOwnerHistory } from "./clawsweeper-regression-provenance.js";
 import { validateDecisionProcessGates } from "./review-process-gates.js";
 import type {
+  CloseReason,
   Decision,
   FileModeSnapshot,
   GitInfo,
   Item,
   ItemContext,
+  PromptGitMetadata,
+  ReviewLabelName,
   ReviewPromptBuild,
   ReviewPromptRuntimeHints,
   ReviewPromptTelemetry,
@@ -65,7 +77,7 @@ import {
 } from "./openclaw-codex-source.js";
 import { repositoryProfileFor, slugForRepo, normalizeRepo } from "./repository-profiles.js";
 import { readBoundedReviewResult } from "./review-output-policy.js";
-import { appendReviewUsage } from "./review-usage.js";
+import { appendReviewUsage, type ReviewTokenUsage } from "./review-usage.js";
 import { asRecord, nonBlankStringOrUndefined } from "./value-coerce.js";
 import { evidenceEntry } from "./clawsweeper-report-helpers.js";
 import {
@@ -265,20 +277,45 @@ export function createReviewCoreRuntime({
     return prCloseCoverageProofPromptTemplateCache;
   }
 
-  function reviewDecisionSchemaText(): string {
+  function reviewDecisionSchemaText(kind?: Item["kind"], hasLinkedDocs = false): string {
     reviewDecisionSchemaCache ??= readFileSync(CLAWSWEEPER_DECISION_SCHEMA_PATH, "utf8");
-    return reviewDecisionSchemaCache;
-  }
-
-  function contextJsonForPrompt(
-    context: ItemContext,
-    kind: Item["kind"],
-    networkCapability: ReviewPromptRuntimeHints["networkCapability"],
-  ): string {
-    const promptContext = reviewPromptContext(context, {
-      agentCanReadGitHub: networkCapability !== undefined && networkCapability !== "none",
-    });
-    return serializeReviewContext(promptContext, kind === "pull_request" ? context.pullFiles : []);
+    if (!kind) return reviewDecisionSchemaCache;
+    const schema = JSON.parse(reviewDecisionSchemaCache);
+    for (const key of Object.keys(MODEL_DECISION_DEFAULTS[kind])) delete schema.properties[key];
+    schema.required = schema.required.filter((key: string) =>
+      Object.hasOwn(schema.properties, key),
+    );
+    const reasons = schema.properties.closeReason;
+    reasons.enum = reasons.enum.filter(
+      (reason: CloseReason) => !closeReasonItemKindError(reason, kind),
+    );
+    const justifications = schema.properties.labelJustifications;
+    const labels = justifications.items.properties.label;
+    labels.enum = labels.enum.filter((label: ReviewLabelName) =>
+      modelReviewLabelApplies(kind, label),
+    );
+    justifications.description =
+      kind === "issue"
+        ? "One per selected priority, impact and maturity label."
+        : "One per selected merge-risk label.";
+    if (kind === "pull_request") {
+      const nextStep = schema.properties.nextStep;
+      const action = nextStep.anyOf[1];
+      action.properties.kind.enum.push("author_hold");
+      nextStep.anyOf.push({ type: "array", minItems: 1, items: action });
+      nextStep.description +=
+        " Use author_hold for an active author pause. Return a list for multiple independent actions.";
+    }
+    if (kind === "issue" && hasLinkedDocs) {
+      schema.properties.incidentalDocsPages = {
+        type: "array",
+        items: { type: "string" },
+        description:
+          "Exact URLs from linkedDocsPages used only for background. Do not exempt the reported procedure even if the proposed fix is runtime-only. When the issue body is shortened or usage is uncertain, do not claim an exemption. For a main-only close cite each remaining page (target repo, docs source file, full fetched main SHA) and say what its instructions establish in evidence.detail. Keep a reported docs mismatch open if affected release users still get failing steps. A link supplied only as background is not a docs defect.",
+      };
+      schema.required.push("incidentalDocsPages");
+    }
+    return JSON.stringify(schema);
   }
 
   function buildReviewPrompt(
@@ -293,7 +330,14 @@ export function createReviewCoreRuntime({
     const sections = reviewPromptSections(item, context, runtimeHints);
     const prompt = fillPromptSlot(
       fillPromptSlot(
-        templates.core,
+        fillPromptSlot(
+          templates.core,
+          "{{classification_rubric}}",
+          item.kind === "issue"
+            ? `${CLASSIFICATION_RUBRIC} For ` +
+                "`impact:ux-release-blocker`, `bestSolution`/`workReason` recommend a Doctor or Fix button, setup wizard, inline recovery, or visible command launcher."
+            : "PR priority and impact labels belong to the independent classifier, not this review (https://github.com/openclaw/clawsweeper/pull/2227). Assess finding severity normally.",
+        ),
         "{{item_kind_review}}",
         renderReviewSections(templates[item.kind], sections).trim(),
       ),
@@ -305,7 +349,27 @@ export function createReviewCoreRuntime({
     );
     const kindPolicy = profile.kindPromptNotes?.[item.kind];
     const repositoryPolicy = `\n## Repository Policy\n\n${renderReviewSections(profile.promptNote, sections)}${kindPolicy ? `\n\n${renderReviewSections(kindPolicy, sections)}` : ""}\n`;
-    const contextJson = contextJsonForPrompt(context, item.kind, runtimeHints.networkCapability);
+    const gitMetadata: PromptGitMetadata | undefined =
+      item.kind === "pull_request"
+        ? {
+            oids: git.latestRelease?.sha ? [git.mainSha, git.latestRelease.sha] : [git.mainSha],
+          }
+        : undefined;
+    if (runtimeHints.localRange && gitMetadata) {
+      const head = asRecord(asRecord(context.pullRequest).head).sha;
+      // Local review renders the synthetic item URL in Repository State and GitHub Context.
+      for (const url of [item.url, asRecord(context.issue).html_url]) {
+        if (typeof head === "string" && url === `local:${head}`) gitMetadata.oids.push(head);
+      }
+    }
+    const contextJson = serializeReviewContext(
+      reviewPromptContext(context, {
+        agentCanReadGitHub:
+          runtimeHints.networkCapability !== undefined && runtimeHints.networkCapability !== "none",
+      }),
+      item.kind === "pull_request" ? context.pullFiles : [],
+      gitMetadata,
+    );
     const prEvidence =
       item.kind === "pull_request"
         ? buildPullRequestReviewEvidence({
@@ -315,16 +379,24 @@ export function createReviewCoreRuntime({
           })
         : null;
     const introductionEvidence = prEvidence
-      ? `\n\n## PR Introduction Evidence\n\n\`\`\`json\n${serializeReviewContext(prEvidence, [
-          prEvidence.introduced,
-        ])}\n\`\`\`\n`
+      ? `\n\n## PR Introduction Evidence\n\n\`\`\`json\n${serializeReviewContext(
+          prEvidence,
+          [prEvidence.introduced],
+          gitMetadata,
+          [prEvidence, ...Object.values(prEvidence), prEvidence.testMerge.result],
+        )}\n\`\`\`\n`
       : "";
+    const historyOids: string[] = [];
+    if (gitMetadata) gitMetadata.historyOids = historyOids;
     const provenanceEvidence = prEvidence
       ? `\n## Provenance Evidence\n\n\`\`\`json\n${serializeReviewContext(
           runtimeHints.provenanceEvidence ?? PROVENANCE_NOT_RUN,
+          [],
+          gitMetadata ? { oids: historyOids } : undefined,
+          runtimeHints.provenanceEvidence?.areas.flatMap((area) => area.commits),
         )}\n\`\`\`\n`
       : "";
-    const schema = reviewDecisionSchemaText();
+    const schema = reviewDecisionSchemaText(item.kind, Boolean(context.linkedDocsPages?.length));
     const proofScratchDir = runtimeHints.proofScratchDir?.trim();
     const mediaProofPrompt = sections.media
       ? mediaProofRuntimePrompt(runtimeHints.mediaProofSummary, runtimeHints.mediaProofManifestPath)
@@ -361,7 +433,7 @@ ${runtimeHints.exactTuplePrompt.trim()}
 - Target repo: ${item.repo}
 - Item: #${item.number}
 - Type: ${item.kind}
-- Title: ${omitReviewedFixtureReferences(item.title)}
+- Title: ${usesReviewedFixturePolicy() ? omitReviewedFixtureReferences(item.title) : item.title}
 - URL: ${item.url}
 - Author: ${item.author}${runtimeHints.localRange ? " (unverified local Git display name)" : ""}
 - Author association: ${item.authorAssociation}${runtimeHints.localRange ? " (synthetic contributor proof context; GitHub role is unverified)" : ""}
@@ -389,6 +461,7 @@ ${exactTuple}${extra}
 `;
     return {
       text,
+      ...(gitMetadata ? { gitMetadata } : {}),
       telemetry: {
         promptChars: text.length,
         staticPromptChars: prompt.length + repositoryPolicy.length,
@@ -776,6 +849,7 @@ ${exactTuple}${extra}
   }
 
   function runReviewCheckoutInspection(options: {
+    schemaPath?: string;
     itemNumber: number;
     openclawDir: string;
     preserveCodexAuth?: boolean;
@@ -796,7 +870,7 @@ ${exactTuple}${extra}
       };
     }
     return runAgentCheckoutInspection({
-      schemaPath: CLAWSWEEPER_DECISION_SCHEMA_PATH,
+      schemaPath: options.schemaPath ?? CLAWSWEEPER_DECISION_SCHEMA_PATH,
       scanSource: options.scanSource,
       initialPrompt: options.initialPrompt,
       cwd: options.openclawDir,
@@ -837,7 +911,7 @@ ${exactTuple}${extra}
     workDir: string;
     additionalPrompt?: string;
     proofScratchDir?: string;
-    prompt?: string;
+    prompt?: string | ReviewPromptBuild;
     qualifiedOwnCurrentCheck?: boolean;
     reviewEnv?: NodeJS.ProcessEnv;
     promptFileBytes?: number;
@@ -845,6 +919,7 @@ ${exactTuple}${extra}
     streamFileBytes?: number;
     quietLogs?: boolean;
     extraCodexConfig?: string[];
+    onUsage?: (usage: ReviewTokenUsage | null) => void;
   }): Decision {
     if (!Number.isSafeInteger(options.resultFileBytes) || options.resultFileBytes <= 0) {
       throw new UserFacingCommandError("Review result output requires a positive byte limit.");
@@ -856,6 +931,11 @@ ${exactTuple}${extra}
       ...(options.reviewTreeRoot === undefined ? {} : { reviewTreeRoot: options.reviewTreeRoot }),
     });
     ensureDir(options.workDir);
+    const schemaPath = join(options.workDir, `${options.item.number}.schema.json`);
+    writeFileSync(
+      schemaPath,
+      reviewDecisionSchemaText(options.item.kind, Boolean(options.context.linkedDocsPages?.length)),
+    );
     const promptPath = join(options.workDir, `${options.item.number}.prompt.md`);
     rmSync(promptPath, { force: true });
     const proofScratchDir =
@@ -869,13 +949,14 @@ ${exactTuple}${extra}
     if (existsSync(outputPath)) unlinkSync(outputPath);
     const codexEnv =
       options.reviewEnv ?? reviewEnvironment(options.sandboxMode, options.preserveCodexAuth);
-    const prompt =
+    const built =
       options.prompt ??
       buildReviewPrompt(options.item, options.context, options.git, options.additionalPrompt, {
         ...mediaProofRuntimeHints(proofScratchDir, preparedMediaProof),
         targetDir: options.openclawDir,
         ...reviewNetworkCapability(options.sandboxMode, codexEnv),
-      }).text;
+      });
+    const prompt = typeof built === "string" ? built : built.text;
     if (
       options.promptFileBytes !== undefined &&
       options.promptFileBytes > 0 &&
@@ -890,11 +971,15 @@ ${exactTuple}${extra}
       options.item.kind === "pull_request"
         ? {
             kind: "committed",
+            ...(typeof built !== "string" && built.gitMetadata
+              ? { gitMetadata: built.gitMetadata }
+              : {}),
             baseSha: nonBlankStringOrUndefined(asRecord(pull.base).sha) ?? "",
             headSha: nonBlankStringOrUndefined(asRecord(pull.head).sha) ?? "",
           }
         : { kind: "prompt" };
     const checkoutInspection = runReviewCheckoutInspection({
+      schemaPath,
       scanSource,
       initialPrompt: prompt,
       itemNumber: options.item.number,
@@ -907,8 +992,14 @@ ${exactTuple}${extra}
     if (checkoutInspection.error || checkoutInspection.status !== 0) {
       const stderr = redactedOutputTail(checkoutInspection.stderr);
       const stdout = redactedOutputTail(checkoutInspection.stdout);
+      // The runner reason leads: OpenClaw prints unrelated plugin warnings to stderr.
+      const reason = redactedOutputTail(checkoutInspection.error?.message, 2000);
+      const output = stderr || stdout;
+      const detail = reason
+        ? [reason, output.slice(-2000)].filter(Boolean).join("\n")
+        : output || "unknown sandbox failure";
       throw new CodexReviewError({
-        message: `Read-only checkout inspection failed for #${options.item.number}: ${stderr || stdout || checkoutInspection.error?.message || "unknown sandbox failure"}`,
+        message: `Read-only checkout inspection failed for #${options.item.number}: ${detail}`,
         status: checkoutInspection.status,
         stdout,
         stderr,
@@ -951,7 +1042,7 @@ ${exactTuple}${extra}
         "-C",
         options.openclawDir,
         "--output-schema",
-        CLAWSWEEPER_DECISION_SCHEMA_PATH,
+        schemaPath,
         "--output-last-message",
         outputPath,
         "--json",
@@ -975,7 +1066,7 @@ ${exactTuple}${extra}
     });
     const processFinishedAt = Date.now();
     // Complete the best-effort local handoff before failure can terminate the process.
-    appendReviewUsage({
+    const usage = appendReviewUsage({
       record: {
         target_repo: options.item.repo,
         item_number: options.item.number,
@@ -990,10 +1081,11 @@ ${exactTuple}${extra}
               : "failed",
         duration_ms: processFinishedAt - processStartedAt,
       },
-      codexHome: codexEnv.CODEX_HOME,
+      codexHome: agentRunner(codexEnv) === "codex" ? codexEnv.CODEX_HOME : undefined,
       startedAt: processStartedAt,
       finishedAt: processFinishedAt,
     });
+    options.onUsage?.(usage);
     const dirtyAfter = openclawDirtyStatus(options.openclawDir);
     if (dirtyAfter) {
       throw new Error(
@@ -1033,6 +1125,11 @@ ${exactTuple}${extra}
             `[review] ${new Date().toISOString()} decision-repair-turn #${options.item.number} ok`,
           );
         }
+        decision.testingReview.lowValueTests = verifyTestCutSources(
+          decision.testingReview.lowValueTests,
+          options.openclawDir,
+          nonBlankStringOrUndefined(asRecord(pull.head).sha),
+        );
         return {
           ...verifyLikelyOwnerHistory(decision, {
             checkoutDir: options.openclawDir,

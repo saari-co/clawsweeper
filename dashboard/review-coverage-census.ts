@@ -1,4 +1,8 @@
 import type { DurableStorage } from "./durable-storage.ts";
+import {
+  observeCensusAcceptFailure,
+  type CensusAcceptOperation,
+} from "../src/coverage-census-diagnostics.ts";
 import type {
   ReviewCoverageInventorySnapshot,
   ReviewCoverageOpenItem,
@@ -12,6 +16,8 @@ import {
   censusItem,
   censusIdentifier,
   censusPage,
+  censusObservationWindow,
+  type CensusObservationWindow,
   censusRecord,
   censusRepository,
   censusToken,
@@ -22,6 +28,8 @@ import {
 } from "../src/review-coverage-census.ts";
 
 type Connection = {
+  observationWindow?: CensusObservationWindow;
+  observationAttempt?: string;
   cursor: string | null;
   done: boolean;
   count: number;
@@ -68,6 +76,8 @@ type RepositoryState = {
   isolated?: boolean;
 };
 type Control = {
+  observationWindow?: CensusObservationWindow;
+  serverClock?: boolean;
   attempt: string;
   until: number;
   frontier: string;
@@ -106,6 +116,9 @@ export class ReviewCoverageCensusStore {
     );
     storage.sql.exec(
       "CREATE INDEX IF NOT EXISTS coverage_census_items_slot ON coverage_census_items(slot,repo,generation)",
+    );
+    storage.sql.exec(
+      "CREATE INDEX IF NOT EXISTS coverage_census_items_usage ON coverage_census_items(slot,bytes)",
     );
     storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS coverage_census_cursors (repo TEXT NOT NULL, generation TEXT NOT NULL, pass INTEGER NOT NULL, kind TEXT NOT NULL, cursor TEXT NOT NULL, PRIMARY KEY(repo,generation,pass,kind,cursor))",
@@ -430,6 +443,26 @@ export class ReviewCoverageCensusStore {
       };
     });
   }
+  prepare(value: unknown, now = Date.now()) {
+    const v = censusRecord(value),
+      attempt = censusIdentifier(v.attempt);
+    if (v.version !== CENSUS.version) throw new Error("invalid census population");
+    return this.storage.transactionSync(() => {
+      const old = this.meta<Control>("control");
+      if (old && old.attempt !== attempt && old.until > now)
+        throw new Error("census lease conflict");
+      const observationWindow = { id: crypto.randomUUID(), startedAt: new Date(now).toISOString() };
+      this.putMeta("control", {
+        attempt,
+        until: now + CENSUS.leaseMs,
+        frontier: old?.frontier ?? "",
+        finalize: old?.finalize ?? "",
+        turn: old?.turn ?? 0,
+        observationWindow,
+      });
+      return { ok: true, clock: "server-query-window-v1", observationWindow };
+    });
+  }
   async start(value: unknown, now = Date.now()) {
     const v = censusRecord(value),
       attempt = censusIdentifier(v.attempt);
@@ -439,6 +472,8 @@ export class ReviewCoverageCensusStore {
       censusBytes(v) > CENSUS.wireBytes
     )
       throw new Error("invalid census population");
+    const observationWindow =
+      v.observationWindow === undefined ? undefined : censusObservationWindow(v.observationWindow);
     const repositories = v.repositories
       .map(censusRepository)
       .sort((a, b) => a.repo.localeCompare(b.repo));
@@ -462,6 +497,25 @@ export class ReviewCoverageCensusStore {
     if (Date.parse(observedAt) > now || Date.parse(observedAt) < latest)
       throw new Error("invalid census observation time");
     const fingerprint = await censusDigest([observedAt, repositories]);
+    const currentControl = this.meta<Control>("control");
+    if (
+      !observationWindow &&
+      currentControl?.attempt === attempt &&
+      currentControl.observationWindow
+    )
+      throw new Error("invalid census observation time");
+    if (observationWindow) {
+      const prepared = this.lease(attempt, now).observationWindow;
+      if (
+        !prepared ||
+        prepared.id !== observationWindow.id ||
+        prepared.startedAt !== observationWindow.startedAt ||
+        v.observedAt !== prepared.startedAt ||
+        v.repositories.some((r) => censusRecord(r).countsAt !== prepared.startedAt)
+      )
+        throw new Error("invalid census observation time");
+    }
+
     let total = 0,
       sumOverflow = false;
     for (const repository of repositories)
@@ -583,6 +637,7 @@ export class ReviewCoverageCensusStore {
         frontier: old?.frontier ?? "",
         finalize: old?.finalize ?? "",
         turn: old?.turn ?? 0,
+        ...(observationWindow ? { observationWindow, serverClock: true } : {}),
       });
       this.putMeta("population", {
         observed: observedAt,
@@ -689,16 +744,39 @@ export class ReviewCoverageCensusStore {
         first.connection.cursor === null && !first.s.isolated
           ? pool.filter((x) => x.connection.cursor === null && !x.s.isolated).slice(0, 10)
           : [first];
-      const work: CensusWork[] = selected.map(({ s, g, kind, connection }) => ({
-        repo: s.repository.repo,
-        id: s.repository.id,
-        revision: s.repository.revision,
-        generation: g.id,
-        revisionNumber: g.revision,
-        pass: g.pass,
-        kind,
-        cursor: connection.cursor,
-      }));
+      const work: CensusWork[] = selected.map(({ s, g, kind, connection }) => {
+        if (c.serverClock) {
+          if (
+            connection.observationAttempt !== c.attempt ||
+            !connection.observationWindow ||
+            Date.parse(connection.observationWindow.startedAt) < Date.parse(g.passStarted)
+          ) {
+            connection.observationWindow = {
+              id: crypto.randomUUID(),
+              startedAt: new Date(now).toISOString(),
+            };
+            connection.observationAttempt = c.attempt;
+          }
+          this.save(s, now);
+        } else if (connection.observationWindow) {
+          delete connection.observationWindow;
+          delete connection.observationAttempt;
+          this.save(s, now);
+        }
+        return {
+          repo: s.repository.repo,
+          id: s.repository.id,
+          revision: s.repository.revision,
+          generation: g.id,
+          revisionNumber: g.revision,
+          pass: g.pass,
+          kind,
+          cursor: connection.cursor,
+          ...(c.serverClock && connection.observationWindow
+            ? { observationWindow: connection.observationWindow }
+            : {}),
+        };
+      });
       c.frontier = selected.at(-1)!.s.repository.repo;
       c.turn++;
       c.until = now + CENSUS.leaseMs;
@@ -707,58 +785,74 @@ export class ReviewCoverageCensusStore {
     });
   }
   async accept(value: unknown, now = Date.now()) {
-    const v = censusRecord(value),
-      attempt = censusIdentifier(v.attempt),
-      requestId = censusIdentifier(v.requestId);
-    if (
-      v.version !== CENSUS.version ||
-      !Array.isArray(v.pages) ||
-      !v.pages.length ||
-      v.pages.length > 10 ||
-      censusBytes(v) > CENSUS.wireBytes
-    )
-      throw new Error("invalid census acceptance");
-    const pages = v.pages.map(censusPage),
-      digest = await censusDigest(pages);
-    if (new Set(pages.map((p) => p.repo)).size !== pages.length)
-      throw new Error("duplicate census page repository");
-    const hashes = await Promise.all(
-      pages.map(async (p) => ({
-        page: p,
-        hash: await censusDigest([
-          this.state(p.repo).active?.connections[p.kind].digest ?? "",
-          p.items,
-        ]),
-      })),
-    );
-    for (const { page, hash } of hashes) await this.verifyRetained(page, hash, now);
-    return this.storage.transactionSync(() => {
-      const receipt = this.rows(
-        "SELECT attempt,digest,result FROM coverage_census_receipts WHERE id=?",
-        requestId,
-      )[0];
-      if (receipt) {
-        if (receipt.attempt !== attempt || receipt.digest !== digest)
-          throw new Error("census replay conflict");
-        return { ok: true, ...(JSON.parse(String(receipt.result)) as object), replayed: true };
-      }
-      const control = this.lease(attempt, now);
-      if (this.meta<boolean>("blocked") === true) throw new Error("census capacity blocked");
-      for (const { page: p, hash } of hashes) this.acceptPage(p, hash, requestId, now);
-      const result = { accepted: true, requestId };
-      this.storage.sql.exec(
-        "INSERT INTO coverage_census_receipts(id,attempt,digest,result,created) VALUES(?,?,?,?,?)",
-        requestId,
-        attempt,
-        digest,
-        JSON.stringify(result),
-        now,
+    let operation: CensusAcceptOperation = "validate";
+    const observe = (next: CensusAcceptOperation) => {
+      operation = next;
+    };
+    try {
+      const v = censusRecord(value),
+        attempt = censusIdentifier(v.attempt),
+        requestId = censusIdentifier(v.requestId);
+      if (
+        v.version !== CENSUS.version ||
+        !Array.isArray(v.pages) ||
+        !v.pages.length ||
+        v.pages.length > 10 ||
+        censusBytes(v) > CENSUS.wireBytes
+      )
+        throw new Error("invalid census acceptance");
+      observe("digest");
+      const pages = v.pages.map(censusPage),
+        digest = await censusDigest(pages);
+      if (new Set(pages.map((p) => p.repo)).size !== pages.length)
+        throw new Error("duplicate census page repository");
+      const hashes = await Promise.all(
+        pages.map(async (p) => ({
+          page: p,
+          hash: await censusDigest([
+            this.state(p.repo).active?.connections[p.kind].digest ?? "",
+            p.items,
+          ]),
+        })),
       );
-      control.until = now + CENSUS.leaseMs;
-      this.putMeta("control", control);
-      this.cleanup(now);
-      return { ok: true, ...result };
-    });
+      observe("retained_verify");
+      for (const { page, hash } of hashes) await this.verifyRetained(page, hash, now);
+      return this.storage.transactionSync(() => {
+        observe("replay");
+        const receipt = this.rows(
+          "SELECT attempt,digest,result FROM coverage_census_receipts WHERE id=?",
+          requestId,
+        )[0];
+        if (receipt) {
+          if (receipt.attempt !== attempt || receipt.digest !== digest)
+            throw new Error("census replay conflict");
+          return { ok: true, ...(JSON.parse(String(receipt.result)) as object), replayed: true };
+        }
+        observe("lease");
+        const control = this.lease(attempt, now);
+        if (this.meta<boolean>("blocked") === true) throw new Error("census capacity blocked");
+        for (const { page: p, hash } of hashes)
+          this.acceptPage(p, hash, requestId, now, observe, attempt, control.serverClock === true);
+        observe("receipt");
+        const result = { accepted: true, requestId };
+        this.storage.sql.exec(
+          "INSERT INTO coverage_census_receipts(id,attempt,digest,result,created) VALUES(?,?,?,?,?)",
+          requestId,
+          attempt,
+          digest,
+          JSON.stringify(result),
+          now,
+        );
+        control.until = now + CENSUS.leaseMs;
+        this.putMeta("control", control);
+        observe("cleanup");
+        this.cleanup(now);
+        return { ok: true, ...result };
+      });
+    } catch (error) {
+      observeCensusAcceptFailure(error, operation);
+      throw error;
+    }
   }
   private checkedPayload(row: Record<string, unknown>): ReviewCoverageOpenItem {
     const payload = String(row.payload);
@@ -872,7 +966,16 @@ export class ReviewCoverageCensusStore {
       throw new Error("census retained accounting");
     return usage;
   }
-  private acceptPage(p: CensusPage, hash: string, receipt: string, now: number) {
+  private acceptPage(
+    p: CensusPage,
+    hash: string,
+    receipt: string,
+    now: number,
+    observe: (operation: CensusAcceptOperation) => void,
+    attempt: string,
+    serverClock: boolean,
+  ) {
+    observe("checkpoint");
     const s = this.state(p.repo),
       g = s.active,
       c = g?.connections[p.kind];
@@ -888,7 +991,35 @@ export class ReviewCoverageCensusStore {
       c.done
     )
       throw new Error("census checkpoint conflict");
-    if (Date.parse(p.observedAt) > now || Date.parse(p.observedAt) < Date.parse(g.passStarted))
+    if (serverClock || p.observationWindow || c.observationWindow) {
+      const expected = c.observationWindow,
+        received = p.observationWindow;
+      if (
+        !expected ||
+        !received ||
+        c.observationAttempt !== attempt ||
+        expected.id !== received.id ||
+        expected.startedAt !== received.startedAt ||
+        p.observedAt !== null ||
+        Date.parse(received.startedAt) > now ||
+        Date.parse(received.startedAt) < Date.parse(g.passStarted)
+      )
+        throw new Error("census observation window conflict");
+      // The query ran inside [issuedAt, request receipt], both owned by this DO.
+      // Source timestamps may advance after issuance but never past receipt.
+      if (
+        p.items.some(
+          (item) =>
+            Date.parse(item.updated_at) > now ||
+            (item.reopened_at != null && Date.parse(item.reopened_at) > now),
+        )
+      )
+        throw new Error("future census identity");
+    } else if (
+      p.observedAt === null ||
+      Date.parse(p.observedAt) > now ||
+      Date.parse(p.observedAt) < Date.parse(g.passStarted)
+    )
       throw new Error("census observation window conflict");
     if (
       p.next &&
@@ -919,6 +1050,7 @@ export class ReviewCoverageCensusStore {
         }
       }
     }
+    observe("cursor");
     const cursorBound =
       !!p.cursor &&
       Number(this.rows("SELECT COUNT(*) AS n FROM coverage_census_cursors")[0]?.n ?? 0) >=
@@ -933,6 +1065,7 @@ export class ReviewCoverageCensusStore {
         p.kind,
         p.cursor,
       );
+    observe("retained_usage");
     const usage = this.retainedUsage();
     const exceeds = (rows = 0, bytes = 0) =>
       usage.rows + rows > MAX_ROWS ||
@@ -943,6 +1076,7 @@ export class ReviewCoverageCensusStore {
     // read/delete is additionally bounded to pageNodes metadata rows, not payloads.
     let reclaimRemaining = CENSUS.identities;
     let newlySeen = 0;
+    observe("items");
     for (const item of p.items) {
       const old = this.rows(
         "SELECT seen,bytes,slot FROM coverage_census_items WHERE repo=? AND generation=? AND kind=? AND number=?",
@@ -1033,6 +1167,7 @@ export class ReviewCoverageCensusStore {
       usage.bytes += byteDelta;
       usage.stagingBytes += byteDelta;
     }
+    observe("advance");
     const actual = this.retainedUsage();
     if (
       actual.rows !== usage.rows ||
@@ -1046,6 +1181,8 @@ export class ReviewCoverageCensusStore {
     c.stable = c.stable && (c.total === null || c.total === p.total);
     c.total = p.total;
     c.digest = hash;
+    delete c.observationWindow;
+    delete c.observationAttempt;
     c.done = !p.hasNext || cursorBound;
     c.cursor = c.done ? null : p.next;
     if (c.count > CENSUS.identities) throw new Error("census identity bound");
@@ -1068,7 +1205,7 @@ export class ReviewCoverageCensusStore {
         pulls: b.count,
         stable: a.stable && b.stable,
         start: g.passStarted,
-        end: p.observedAt,
+        end: p.observedAt ?? new Date(now).toISOString(),
       };
       g.prunePass = g.pass;
       const previous = g.previous;
@@ -1096,6 +1233,7 @@ export class ReviewCoverageCensusStore {
         g.id,
       );
     }
+    observe("save");
     this.save(s, now);
   }
   private promote(s: RepositoryState, now: number, cleanupBudget: number) {
@@ -1182,6 +1320,20 @@ export class ReviewCoverageCensusStore {
       }
       c.until = now + CENSUS.leaseMs;
       this.putMeta("control", c);
+      return { ok: true };
+    });
+  }
+  // Only the attempt that holds the lease can end it early; any other caller is a no-op.
+  release(value: unknown, now = Date.now()) {
+    const v = censusRecord(value),
+      attempt = censusIdentifier(v.attempt);
+    if (v.version !== CENSUS.version) throw new Error("invalid census release");
+    return this.storage.transactionSync(() => {
+      const c = this.meta<Control>("control");
+      if (c && c.attempt === attempt && c.until >= now) {
+        c.until = now - 1;
+        this.putMeta("control", c);
+      }
       return { ok: true };
     });
   }

@@ -61,7 +61,7 @@ import {
   GitHubDispatchError,
   ghJson,
   ghJsonEach,
-  ghJsonLines,
+  ghJsonLinesPage,
   ghJsonOnce,
   ghObservedMutationCommand,
   ghRawOnceWithCheckpoint,
@@ -82,6 +82,7 @@ import {
 } from "./clawsweeper-github-runtime.js";
 import { exactPublicationPublicReadToken } from "./github-public-read.js";
 import { createItemContext } from "./clawsweeper-item-context.js";
+import type { CreateApplyDecisionWorkflowDependencies } from "./clawsweeper-apply-dependencies.js";
 import {
   applyBlockingProtectedLabels,
   applyKindArg,
@@ -383,7 +384,7 @@ const reviewPlanning = createReviewPlanning({
   maxPlanShardCount: MAX_PLAN_SHARD_COUNT,
   targetRepo,
   ghJson,
-  ghJsonLines,
+  ghJsonLinesPage,
   fetchReviewedPrActivityCursor,
   ghPaged,
   githubCount,
@@ -409,17 +410,17 @@ const {
   selectCandidates,
 } = reviewPlanning;
 
-function fetchReviewStructuralRecord(options: {
+async function fetchReviewStructuralRecord(options: {
   item: Item;
   git: GitInfo;
   reviewPolicy: string;
   reviewModel: string;
   onPullIdentity?: (identity: { baseSha: string; headSha: string }) => void;
-}): ReviewStructuralRecord | null {
+}): Promise<ReviewStructuralRecord | null> {
   if (!options.git.releaseStateComplete) return null;
   const [owner, name] = options.item.repo.split("/");
   if (!owner || !name) return null;
-  const externalRelationSensitive = structuralExternalRelationSensitivity(options.item);
+  const externalRelationSensitive = await structuralExternalRelationSensitivity(options.item);
   if (externalRelationSensitive === null) {
     throw new Error(`structural relation probe failed for #${options.item.number}`);
   }
@@ -440,7 +441,11 @@ function fetchReviewStructuralRecord(options: {
     const pull = asRecord(asRecord(asRecord(response).data).repository).pullRequest;
     const headSha = nonBlankStringOrUndefined(asRecord(pull).headRefOid)?.trim().toLowerCase();
     if (!headSha) return null;
-    const pullChecks = pullChecksContext(options.item.number, headSha);
+    const pullChecks = pullChecksContext(
+      options.item.number,
+      headSha,
+      nonBlankStringOrUndefined(asRecord(pull).baseRefName),
+    );
     if (!completePullChecksContext(pullChecks)) return null;
     pullChecksDigest = sha256(stableJson(reviewPullChecksDigestParts(pullChecks)));
     options.onPullIdentity?.({
@@ -466,6 +471,62 @@ function fetchReviewStructuralRecord(options: {
 }
 
 const { collectItemContext } = createItemContext(relatedContext);
+
+async function collectReviewItemContext(
+  item: Item,
+  options?: Parameters<typeof collectItemContext>[1],
+): Promise<ItemContext> {
+  const relations = await relatedContext.prepareReviewRelations(item);
+  return createItemContext(relations).collectItemContext(item, options);
+}
+
+const prepareApplyItemContext: CreateApplyDecisionWorkflowDependencies["prepareApplyItemContext"] =
+  async (item, options) => {
+    const relations = relatedContext.createApplyRelations();
+    if (!relations) return null;
+    await relations.prepare(item);
+    const { collectItemContext: collectPreparedContext } = createItemContext(relations);
+    if (item.kind !== "pull_request" || !options.prepareCounterparts) return collectPreparedContext;
+    const context = collectPreparedContext(item, {
+      fullTimelineForRelations: true,
+      reviewCacheDigest: true,
+      liveReadGeneration: options.liveReadGeneration,
+      bypassGenerationCache: true,
+    });
+    const counterparts = new Set<number>();
+    contextHydration.sameAuthorCounterpartApplyReason(
+      item,
+      context.relatedItems ?? [],
+      (number, kind) => {
+        if (kind === "issue" && options.hasReport(number)) counterparts.add(number);
+        return true;
+      },
+    );
+    if (options.includeImplementationLinkedIssue) {
+      // Match close execution's full-body provenance read; the review context
+      // deliberately truncates long PR bodies before their closing directives.
+      const { body } = ghJson<{ body?: unknown }>([
+        "api",
+        `repos/${item.repo}/pulls/${item.number}`,
+        "--jq",
+        "{body}",
+      ]);
+      if (typeof body === "string") {
+        const linked = linkedIssueNumbersForImplementationProvenance(body, item.repo);
+        if (linked?.length === 1 && options.hasReport(linked[0]!)) counterparts.add(linked[0]!);
+      }
+    }
+    for (const number of counterparts) {
+      const counterpart = fetchItem(number, {
+        liveReadGeneration: options.liveReadGeneration,
+        bypassGenerationCache: true,
+      });
+      await relations.prepare(counterpart.item);
+    }
+    // The workflow clears preliminary GitHub reads and refetches the primary
+    // before installing its guards. Only historical cluster evidence is retained.
+    return collectPreparedContext;
+  };
 
 const reviewRuntime = createReviewRuntime({
   reviewItemPromptPaths: REVIEW_ITEM_PROMPT_PATHS,
@@ -592,7 +653,7 @@ export {
 };
 
 const currentReviewRevision = (item: Item): string =>
-  readCurrentReviewRevision(item, collectItemContext);
+  readCurrentReviewRevision(item, (number) => commandOperations.liveIssueSourceRevision(number));
 const reviewCommentWorkflow = createReviewCommentWorkflow(currentReviewRevision);
 export const {
   canPatchReviewComment,
@@ -703,7 +764,7 @@ const { reviewCommand: reviewCommandWithoutReceipts } = createReviewCommandWorkf
   ...contextHydration,
   buildLocalRangeReview,
   ...reviewRuntime,
-  collectItemContext,
+  collectItemContext: collectReviewItemContext,
   ...reviewCommentWorkflow,
   pullHeadShaFromContext,
   reviewStructuralPullStateFromContext,
@@ -731,8 +792,8 @@ const { reviewCommand: reviewCommandWithoutReceipts } = createReviewCommandWorkf
   targetRepo,
 });
 
-function reviewCommand(args: Args): void {
-  withMutationReceiptRunner(null, () => reviewCommandWithoutReceipts(args));
+function reviewCommand(args: Args): Promise<void> {
+  return withMutationReceiptRunner(null, () => reviewCommandWithoutReceipts(args));
 }
 
 const { applyDecisionsCommandInner: applyDecisionsWithoutReceipts } = createApplyDecisionWorkflow({
@@ -786,6 +847,7 @@ const { applyDecisionsCommandInner: applyDecisionsWithoutReceipts } = createAppl
   closeReasonFilterText,
   closeReasonsArg,
   collectItemContext,
+  prepareApplyItemContext,
   ...repositoryPaths,
   ensureDir,
   ensureRuntimeDelayFits,
@@ -815,8 +877,8 @@ const { applyDecisionsCommandInner: applyDecisionsWithoutReceipts } = createAppl
   validateCloseDecision,
 });
 
-function applyDecisionsCommandInner(args: Args, budget: GitHubRuntimeBudget): void {
-  withMutationReceiptRunner(null, () => applyDecisionsWithoutReceipts(args, budget));
+function applyDecisionsCommandInner(args: Args, budget: GitHubRuntimeBudget): Promise<void> {
+  return withMutationReceiptRunner(null, () => applyDecisionsWithoutReceipts(args, budget));
 }
 
 function artifactTargetIsOpen(number: number, openNumbers: Set<number> | null): boolean {

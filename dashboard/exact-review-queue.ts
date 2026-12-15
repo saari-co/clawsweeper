@@ -1,5 +1,10 @@
 import { exactReviewWarningEvidence } from "./exact-review-warning-evidence.ts";
 import { ReviewCoverageCensusStore } from "./review-coverage-census.ts";
+import {
+  censusAcceptFailureDetail,
+  censusFailureCategory,
+  type CensusPhase,
+} from "../src/coverage-census-diagnostics.ts";
 import { StoredJsonCorruptionError, encodeStoredJson } from "./stored-json.ts";
 import {
   ReadModelCompressionStore,
@@ -16,8 +21,19 @@ import { stableJson } from "../src/stable-json.ts";
 import { CLAWSWEEPER_APP_BOT_LOGINS } from "../src/clawsweeper-bot-identity.ts";
 import { exactReviewSourceRevisionMaterial } from "./exact-review-source-revision.ts";
 import { requiresVerifiedMaintainerReviewRequest } from "./maintainer-author.ts";
-import { requiresMaintainerReviewRequest } from "../src/maintainer-review-policy.ts";
-import { INITIAL_PR_REVIEW_QUIET_MS } from "../src/pr-review-policy.ts";
+import {
+  completedIssueReviewAt,
+  legacyIssueMayRepeat,
+  isExplicitReviewRequest,
+  requiresMaintainerReviewRequest,
+} from "../src/maintainer-review-policy.ts";
+import {
+  INITIAL_PR_REVIEW_QUIET_MS,
+  isPendingCommentSync,
+  publishedKeepOpenPullHead,
+  type PendingCommentSync,
+} from "../src/pr-review-policy.ts";
+import { frontMatterValue } from "../src/report-front-matter.ts";
 import {
   normalizePublicReviewFailure,
   reviewFailureExplanation,
@@ -52,7 +68,14 @@ import {
   type HostedTargetEligibility,
   type HostedTargetAdmission,
 } from "../src/hosted-target-admission.ts";
-import { renderClawSweeperQueuedAcknowledgement } from "../src/repair/comment-command-text.ts";
+import {
+  directReReviewAdditionalPrompt,
+  renderClawSweeperQueuedAcknowledgement,
+} from "../src/repair/comment-command-text.ts";
+import {
+  isAuthorReadOnlyCommandAllowed,
+  reviewCommandAccess,
+} from "../src/repair/comment-router/admission.ts";
 import { commandAckMarker } from "../src/repair/markers.ts";
 import { planCommandAckConvergence } from "../src/repair/command-ack-convergence.ts";
 import type { DirectReReviewDecision } from "../src/repair/direct-re-review-admission.ts";
@@ -147,7 +170,11 @@ import {
 } from "./exact-review-lifecycle.ts";
 import { ExactReviewLifecycleTelemetryStore } from "./exact-review-lifecycle-telemetry.ts";
 import { GithubEgressTelemetryStore } from "./github-egress-telemetry.ts";
-import { resolvePullRequestAcknowledgement } from "./pull-request-acknowledgement.ts";
+import {
+  completedReviewHoldEdit,
+  resolvePullRequestAcknowledgement,
+  supersededAcknowledgementBody,
+} from "./pull-request-acknowledgement.ts";
 import {
   ExactReviewCommandIntakeStore,
   type ExactReviewCommandIntakeRecord,
@@ -241,6 +268,7 @@ import {
   exactReviewLoopItemKey,
   exactReviewRunawayReviewsPerDay,
   exactReviewScheduledOfferReleasesSourceDriftLoop,
+  exactReviewSourceDriftGeneration,
   exactReviewSourceDriftLoopCounted,
   exactReviewSourceDriftLoopReleases,
   exactReviewSourceDriftRequeueLimit,
@@ -403,6 +431,8 @@ export type ExactReviewQueueItem = {
   parkedRecoveryAttempts?: number;
   parkedRecoveryAt?: number;
   parkedTerminalCheckedAt?: number;
+  /** When a parked command's repository was first observed non-hosted. */
+  nonHostedSince?: number;
   dispatchFailureStatus?: number;
   dispatchFailureClass?: ExactReviewDispatchFailureClass;
   dispatchFailureAt?: number;
@@ -694,6 +724,7 @@ type ExactReviewPublicationTransitionFact = {
 };
 type ExactReviewSupersessionAudit = {
   auditId: string;
+  reviewAcknowledgementCommentId?: number | undefined;
   itemKey: string;
   priorRevision: number;
   nextRevision: number;
@@ -804,6 +835,26 @@ const EXACT_REVIEW_PUBLICATION_RECONCILE_LIMIT = 100;
 // This is an idempotency policy, not a storage-size control. Receipts live in
 // individual indexed SQLite rows and are pruned in bounded batches.
 const EXACT_REVIEW_QUEUE_DELIVERY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+// Holds automatic recovery cannot pass, mapped to whether the hold is pinned to
+// the head. oversized_pull_request and source_incompatible are a fixed function
+// of the pinned head. scanner_refused releases only on a fresh explicit
+// request, and maintainer_request_required only on an explicit request or a
+// change to the author's policy, at any head.
+const EXACT_REVIEW_DEAD_LETTER_HOLDS = new Map([
+  ["oversized_pull_request", true],
+  ["source_incompatible", true],
+  ["scanner_refused", false],
+  ["maintainer_request_required", false],
+]);
+// An exhausted command on a repository that stays non-hosted cannot be
+// acknowledged. After this long continuously non-hosted it is a permanent row
+// (one private-repository row sat from August to December), so it terminalizes
+// like other target work. A public observation restarts the window.
+const EXACT_REVIEW_NON_HOSTED_COMMAND_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+// Publication health turns critical when a stale revision is 6 hours old. A
+// stale command publication whose successor evidence is still unproven after
+// 5 hours stays unproven (production rows waited 74 days), so it is settled.
+const EXACT_REVIEW_STALE_PUBLICATION_ACK_WAIT_MS = 5 * 60 * 60 * 1000;
 const EXACT_REVIEW_QUEUE_DELIVERY_PRUNE_BATCH = 1_000;
 const EXACT_REVIEW_QUEUE_DELIVERY_PRUNE_MAX_BATCHES = 5;
 const EXACT_REVIEW_QUEUE_SQL_BINDING_ROW_BATCH = 50;
@@ -924,6 +975,7 @@ type HydrationCacheCleanup = BackfillShadowCleanup & {
   blockedAt: number | null;
 };
 type AlarmWakeReason =
+  | "superseded_receipt"
   | `batch_${"lease" | "departure"}`
   | `${"queue" | "source_authority" | "command_intake" | "credential_circuit" | "payload_maintenance" | "backfill_shadow_cleanup" | "hydration_cache_cleanup"}`;
 type AlarmScheduleDecision = readonly [AlarmWakeReason, number, number];
@@ -931,6 +983,10 @@ type AlarmScheduleDecision = readonly [AlarmWakeReason, number, number];
 // hung runner into a permanent queue owner. The Git fence blocks any in-flight
 // push that outlives this absolute coordinator horizon.
 const DEFAULT_STATE_WRITER_COORDINATOR_MAX_LEASE_AGE_MS = 30 * 60_000;
+const PENDING_COMMENT_SYNC_PREFIX = "pending-comment-sync:";
+const PENDING_COMMENT_SYNC_CURSOR = "pending-comment-sync-cursor";
+const PENDING_COMMENT_SYNC_LIMIT = 40;
+type CommentSyncObservation = PendingCommentSync & { sequence: number; digest?: string };
 const RECORD_EXPORT_DEFAULT_LIMIT = 200;
 const RECORD_EXPORT_MAX_LIMIT = 200;
 const RECORD_EXPORT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
@@ -1111,6 +1167,41 @@ export class ExactReviewQueue {
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
+  }
+
+  private async confirmPendingCommentSync(
+    observation: CommentSyncObservation,
+  ): Promise<PendingCommentSync | null> {
+    const { number, head, delivery } = observation;
+    const key = PENDING_COMMENT_SYNC_PREFIX + number;
+    const digest = this.directPublicationStore.activeItemReportDigest("openclaw-openclaw", number);
+    let stale = Boolean(digest);
+    if (digest && observation.digest !== digest) {
+      const record = await this.directPublicationStore.readExportRecordAsync(
+        "openclaw-openclaw",
+        "items",
+        String(number),
+      );
+      if (
+        record?.content == null ||
+        this.directPublicationStore.activeItemReportDigest("openclaw-openclaw", number) !== digest
+      )
+        return null;
+      const reviewed = publishedKeepOpenPullHead(record.content);
+      stale = Boolean(
+        reviewed &&
+        reviewed !== head &&
+        frontMatterValue(record.content, "current_pull_head_sha") !== head,
+      );
+    }
+    // Acknowledgement or a newer push may win while the report body is in flight.
+    if (this.storage.kv.get(key)?.delivery !== delivery) return null;
+    if (!stale) {
+      this.storage.kv.delete(key);
+      return null;
+    }
+    if (observation.digest !== digest) this.storage.kv.put(key, { ...observation, digest });
+    return { number, head, delivery };
   }
 
   private alarmSampleWindowStartedAt = Number.NEGATIVE_INFINITY;
@@ -1368,24 +1459,45 @@ export class ExactReviewQueue {
     if (
       request.method === "POST" &&
       [
+        "/review-coverage/census/prepare",
         "/review-coverage/census/start",
         "/review-coverage/census/next",
         "/review-coverage/census/accept",
         "/review-coverage/census/fail",
+        "/review-coverage/census/release",
       ].includes(url.pathname)
     ) {
       try {
         const body = await request.json();
-        const result = url.pathname.endsWith("/start")
-          ? await this.coverageCensus.start(body)
-          : url.pathname.endsWith("/next")
-            ? this.coverageCensus.next(body)
-            : url.pathname.endsWith("/accept")
-              ? await this.coverageCensus.accept(body)
-              : this.coverageCensus.fail(body);
+        const result = url.pathname.endsWith("/prepare")
+          ? this.coverageCensus.prepare(body)
+          : url.pathname.endsWith("/start")
+            ? await this.coverageCensus.start(body)
+            : url.pathname.endsWith("/next")
+              ? this.coverageCensus.next(body)
+              : url.pathname.endsWith("/accept")
+                ? await this.coverageCensus.accept(body)
+                : url.pathname.endsWith("/release")
+                  ? this.coverageCensus.release(body)
+                  : this.coverageCensus.fail(body);
         return json(result);
-      } catch {
-        return json({ error: "coverage_checkpoint_rejected" }, 409);
+      } catch (error) {
+        // This reply is behind the signed, private census control route.
+        const phase = (
+          url.pathname.endsWith("/prepare") ? "start" : url.pathname.split("/").at(-1)
+        ) as CensusPhase;
+        const category = censusFailureCategory(error);
+        return json(
+          {
+            error: "coverage_checkpoint_rejected",
+            diagnostic: {
+              phase,
+              category,
+              ...(category === "unclassified" ? censusAcceptFailureDetail(error) : {}),
+            },
+          },
+          409,
+        );
       }
     }
     if (request.method === "POST" && url.pathname === "/review-coverage/inventory") {
@@ -1756,6 +1868,8 @@ export class ExactReviewQueue {
         return json({ error: "reserved_delivery_id" }, 400);
       }
       if (!decision) return json({ error: "invalid_exact_review_item" }, 400);
+      if (decision.priorIssueReviewAt !== undefined && !decision.publication)
+        return json({ error: "queue_owned_issue_review_evidence" }, 400);
       const manualAdmission = decision.sourceAction === MANUAL_REVIEW_SOURCE_ACTION;
       if (manualAdmission) decision.sourceDeliveryId = deliveryId;
       if (
@@ -1882,6 +1996,27 @@ export class ExactReviewQueue {
             dedupe_reason: "review_request_required",
           };
           this.insertDeliveryReceiptSync(deliveryId, now, authenticatedBodyFingerprint);
+          if (
+            decision.targetRepo.toLowerCase() === "openclaw/openclaw" &&
+            Number.isSafeInteger(decision.itemNumber) &&
+            decision.sourceEvent === "pull_request" &&
+            decision.sourceAction === "synchronize" &&
+            decision.sourceHeadVerified === true &&
+            decision.sourceHeadSha &&
+            deliveryId.length <= 200
+          ) {
+            const key = PENDING_COMMENT_SYNC_PREFIX + decision.itemNumber;
+            const previous = this.storage.kv.get(key) as CommentSyncObservation | undefined;
+            const sequence = decision.sourceAuthoritySeq ?? 0;
+            if (!previous?.sequence || sequence > previous.sequence) {
+              this.storage.kv.put(key, {
+                number: decision.itemNumber,
+                head: decision.sourceHeadSha,
+                delivery: deliveryId,
+                sequence,
+              } satisfies CommentSyncObservation);
+            }
+          }
           return {
             replayed: true as const,
             disposition,
@@ -2261,6 +2396,7 @@ export class ExactReviewQueue {
         let supersededRunId: string | null = null;
         let supersessionAudit: ExactReviewSupersessionAudit | null = null;
         let ingressAdmitted = false;
+        let countsHeldCommandSourceDrift = false;
         if (current && !releasesScannerHold && !releasesSourceDriftLoopBySchedule) {
           const ignoredRecovery = isLowPriorityExactReviewDecision(decision);
           if (ignoredRecovery && sourceDriftLoopParked) {
@@ -2453,6 +2589,10 @@ export class ExactReviewQueue {
               supersededRunId = current.claimedRunId || null;
               supersessionAudit = {
                 auditId: crypto.randomUUID(),
+                reviewAcknowledgementCommentId:
+                  current.leaseDecision && isAutomaticPullRequestReview(current.leaseDecision)
+                    ? current.leaseDecision.reviewAcknowledgementCommentId
+                    : undefined,
                 itemKey: key,
                 priorRevision,
                 nextRevision,
@@ -2490,12 +2630,28 @@ export class ExactReviewQueue {
                 : current.decision;
             // Revoke the active lease, but carry a still-current pull request command
             // onto its authoritative pull request successor just as pending coalescing does.
-            const nextDecision =
+            let nextDecision =
               supersedesActiveReview && !preservesActiveCommand
                 ? decision
                 : mergeable || queuesCommandFollowUp
                   ? mergePendingExactReviewDecision(followUpMergeBase, decision)
                   : decision;
+            // Converting to draft advances the revision without revoking the running lease.
+            // Its successor needs the request before the old lifecycle is finalized, just
+            // like a superseding event that arrives during the status write.
+            if (
+              continuesRequestedReview &&
+              !decisionPublicationPolicy(current.decision) &&
+              isExplicitReviewRequest(current.decision) &&
+              (current.state === "pending" ||
+                current.statusSupersedingRevision !== undefined ||
+                (!mergeable && decision.sourceAction === "converted_to_draft"))
+            ) {
+              nextDecision = exactReviewDecisionWithCommand(nextDecision, {
+                ...current.decision,
+                sourceAction: "re_review",
+              });
+            }
             if (
               current.prReviewObservation &&
               isAutomaticPullRequestReview(nextDecision) &&
@@ -2593,10 +2749,34 @@ export class ExactReviewQueue {
               now,
             );
           const sourceDriftRequeueLimit = exactReviewSourceDriftRequeueLimit(this.env);
+          // A deferred publisher's continuation of its held command is the same
+          // self-feeding generation as a direct lifecycle requeue, so it shares
+          // the budget that generation spends.
+          countsHeldCommandSourceDrift =
+            continuesHeldRequest && exactReviewSourceDriftGeneration(decision);
           const sourceDriftLoop =
-            loopKey && sourceDriftRequeueLimit > 0 && exactReviewSourceDriftLoopCounted(decision)
+            loopKey &&
+            sourceDriftRequeueLimit > 0 &&
+            (exactReviewSourceDriftLoopCounted(decision) || countsHeldCommandSourceDrift)
               ? this.reviewLoopStore.sourceDriftLoopSync(loopKey, now)
               : null;
+          if (
+            loopKey &&
+            sourceDriftLoop &&
+            sourceDriftLoop.consecutive >= sourceDriftRequeueLimit &&
+            countsHeldCommandSourceDrift
+          ) {
+            // Never park a command: no successor admits the request, so the
+            // publisher's requeue record ends it superseded, with a status that
+            // names the drift limit (sourceDriftBudgetExhaustedSync).
+            this.writeStateSync(state);
+            return {
+              deduped: true as const,
+              sourceDriftLoop: "requeue_limit_reached" as const,
+              key,
+              state,
+            };
+          }
           if (
             loopKey &&
             sourceDriftLoop &&
@@ -2758,7 +2938,7 @@ export class ExactReviewQueue {
           );
         }
         if (ingressAdmitted && loopKey) {
-          if (exactReviewSourceDriftLoopCounted(decision)) {
+          if (exactReviewSourceDriftLoopCounted(decision) || countsHeldCommandSourceDrift) {
             this.reviewLoopStore.recordSourceDriftGenerationSync(loopKey, now);
           } else if (exactReviewSourceDriftLoopReleases(decision)) {
             this.reviewLoopStore.resetSourceDriftLoopSync(loopKey);
@@ -3196,6 +3376,7 @@ export class ExactReviewQueue {
         ) {
           return json({ error: "review_acknowledgement_comment_conflict" }, 409);
         }
+        this.retireSupersededReceiptWrites(itemKey, Number(reviewAcknowledgementCommentId));
         leaseDecision.reviewAcknowledgementCommentId = Number(reviewAcknowledgementCommentId);
         if (item.revision === leaseRevision) {
           item.decision.reviewAcknowledgementCommentId = Number(reviewAcknowledgementCommentId);
@@ -3213,6 +3394,10 @@ export class ExactReviewQueue {
       if (statusSuccessorSupersedes) {
         this.insertSupersessionAuditSync({
           auditId: crypto.randomUUID(),
+          reviewAcknowledgementCommentId:
+            item.leaseDecision && isAutomaticPullRequestReview(item.leaseDecision)
+              ? item.leaseDecision.reviewAcknowledgementCommentId
+              : undefined,
           itemKey,
           priorRevision: leaseRevision,
           nextRevision: item.revision,
@@ -3693,18 +3878,28 @@ export class ExactReviewQueue {
             lifecycleIdentity.revision,
           )
         : null;
-      const completionLifecycleTerminal =
-        ("commandSuperseded" in completionResult && completionResult.commandSuperseded) ||
-        (lifecycleTerminal === "requeue" &&
-          publicationItem &&
-          !directLifecycleRequeue &&
-          (publicationCompletion?.kind === "published" ||
-            publicationCompletion?.kind === "superseded") &&
-          !completionResult.requeued &&
-          !completionResult.parked &&
-          this.deferredRequeueLeavesCommandSync(leasedPublicationDecision))
-          ? "superseded"
+      const sourceDriftCommandVetoed =
+        "sourceDriftCommandVetoed" in completionResult &&
+        completionResult.sourceDriftCommandVetoed === true;
+      const deferredRequeueLeavesCommand =
+        lifecycleTerminal === "requeue" &&
+        publicationItem &&
+        !directLifecycleRequeue &&
+        (publicationCompletion?.kind === "published" ||
+          publicationCompletion?.kind === "superseded") &&
+        !completionResult.requeued &&
+        !completionResult.parked &&
+        this.deferredRequeueLeavesCommandSync(leasedPublicationDecision);
+      const completionLifecycleTerminal = sourceDriftCommandVetoed
+        ? ("policy_noop" as const)
+        : ("commandSuperseded" in completionResult && completionResult.commandSuperseded) ||
+            deferredRequeueLeavesCommand
+          ? ("superseded" as const)
           : lifecycleTerminal;
+      const sourceDriftExhausted =
+        sourceDriftCommandVetoed ||
+        (deferredRequeueLeavesCommand &&
+          this.sourceDriftBudgetExhaustedSync(leasedPublicationDecision, now));
       const terminalDisposition = exactReviewLifecycleCompletionDisposition({
         projection: projectionBeforeTerminalCommit,
         outcome,
@@ -3721,7 +3916,9 @@ export class ExactReviewQueue {
         exactReviewQueueHasCommandContext(lifecycleItem) &&
         terminalDisposition &&
         terminalDisposition !== "requeue"
-          ? exactReviewTerminalFinalization(terminalDisposition, lifecycleIdentity)
+          ? exactReviewTerminalFinalization(terminalDisposition, lifecycleIdentity, {
+              sourceDriftExhausted,
+            })
           : null;
       const projectionTerminalFinalization =
         terminalFinalization && projectionBeforeTerminalCommit ? terminalFinalization : null;
@@ -3733,6 +3930,7 @@ export class ExactReviewQueue {
           state,
           projection: projectionBeforeTerminalCommit,
           terminalDisposition: projectionTerminalFinalization.disposition,
+          sourceDriftExhausted,
           now,
         });
       } else if (terminalFinalization) {
@@ -4558,6 +4756,10 @@ export class ExactReviewQueue {
           accepted,
           now,
           publicationPath: deferredBatchCompletion ? "batch" : "direct",
+          producerRunId:
+            validFence && accepted.outcome === "accepted"
+              ? (authorityDecision?.publication?.producerRunId ?? owned?.claimedRunId)
+              : undefined,
         });
         if (!deferredBatchCompletion) {
           this.recordLifecycleTelemetryDirect({
@@ -4785,6 +4987,56 @@ export class ExactReviewQueue {
         console.warn("artifact_cache_prune_failed");
       });
       return json({ ok: true, hit: Boolean(receipt), receipt });
+    }
+
+    if (request.method === "POST" && url.pathname === "/github-read-model/pending-comment-sync") {
+      const body = objectValue(await request.json().catch(() => null));
+      if (body.repository !== "openclaw/openclaw")
+        return json({ error: "invalid_repository" }, 400);
+      if (Object.hasOwn(body, "completed")) {
+        const { completed } = body;
+        if (
+          !Array.isArray(completed) ||
+          completed.length > PENDING_COMMENT_SYNC_LIMIT ||
+          !completed.every(isPendingCommentSync)
+        )
+          return json({ error: "invalid_completed" }, 400);
+        this.storage.transactionSync(() => {
+          for (const { number, head, delivery } of completed) {
+            const key = PENDING_COMMENT_SYNC_PREFIX + number;
+            const mark = this.storage.kv.get(key) as CommentSyncObservation | undefined;
+            if (mark?.head === head && mark.delivery === delivery) this.storage.kv.delete(key);
+          }
+        });
+        return json({ ok: true });
+      }
+      const options = { prefix: PENDING_COMMENT_SYNC_PREFIX, limit: PENDING_COMMENT_SYNC_LIMIT };
+      const startAfter = this.storage.kv.get(PENDING_COMMENT_SYNC_CURSOR);
+      let page: Map<string, CommentSyncObservation> = await this.storage.list({
+        ...options,
+        startAfter,
+      });
+      if (!page.size && startAfter) page = await this.storage.list(options);
+      if (page.size === options.limit)
+        this.storage.kv.put(PENDING_COMMENT_SYNC_CURSOR, Array.from(page.keys()).at(-1));
+      else if (startAfter) this.storage.kv.delete(PENDING_COMMENT_SYNC_CURSOR);
+      const pending: PendingCommentSync[] = [];
+      for (const observation of [...page.values()].sort((a, b) => a.sequence - b.sequence)) {
+        try {
+          const mark = await this.confirmPendingCommentSync(observation);
+          if (mark) pending.push(mark);
+        } catch (error) {
+          if (
+            !(
+              error instanceof CanonicalBodyUnavailableError ||
+              error instanceof RecordExportConsistencyError
+            )
+          )
+            throw error;
+          console.warn("Comment maintenance report unavailable; retaining observation");
+        }
+      }
+      return json({ ok: true, pending });
     }
 
     if (request.method === "POST" && url.pathname === "/github-read-model/ingest") {
@@ -5053,17 +5305,6 @@ export class ExactReviewQueue {
           run.outcome === "success" &&
           item.revision <= leaseRevision &&
           directLifecycle?.owedRequeue;
-        if (owedDirectLifecycleRequeue) {
-          this.recordLifecycleTerminal(
-            {
-              canonicalTargetKey: directLifecycle.canonicalTargetKey,
-              fenceKey: item.key,
-              revision: leaseRevision,
-              kind: "requeue",
-            },
-            now,
-          );
-        }
         if (!exactReviewQueueIsPublication(item) && run.outcome !== "success") {
           this.recordReviewFailureAttemptSafely({
             item,
@@ -5092,6 +5333,37 @@ export class ExactReviewQueue {
               this.random,
               this.env,
             );
+        if (owedDirectLifecycleRequeue) {
+          // An exhausted command loop ends with the same deterministic veto as
+          // its /complete callback would; any other owed requeue records requeue.
+          const vetoed =
+            "sourceDriftCommandVetoed" in completion && completion.sourceDriftCommandVetoed;
+          const identity = {
+            canonicalTargetKey: directLifecycle.canonicalTargetKey,
+            fenceKey: item.key,
+            revision: leaseRevision,
+          };
+          this.recordLifecycleTerminal(
+            { ...identity, kind: vetoed ? "policy_noop" : "requeue" },
+            now,
+          );
+          const projection = vetoed
+            ? this.lifecycleProjectionStore.read(
+                identity.canonicalTargetKey,
+                identity.fenceKey,
+                identity.revision,
+              )
+            : null;
+          if (projection) {
+            this.ensureLifecycleTerminalFinalizationDriver({
+              state,
+              projection,
+              terminalDisposition: "policy_noop",
+              sourceDriftExhausted: true,
+              now,
+            });
+          }
+        }
         const { requeued: didRequeue, parked } = completion;
         if ("sourceDriftParked" in completion && completion.sourceDriftParked) {
           sourceDriftParks.push({
@@ -5644,6 +5916,7 @@ export class ExactReviewQueue {
     await this.processBranchAuthorityReservations(startedAt, hostedTargetMetadataToken);
     await this.processSourceAuthorityReservations(startedAt, hostedTargetMetadataToken);
     await this.processCommandIntakes(startedAt, hostedTargetMetadataToken);
+    await this.processSupersededReviewReceipts(startedAt, hostedTargetMetadataToken);
     const hydrationCleanup = this.hydrationCacheCleanup();
     const hydrationPass =
       hydrationCleanup?.completedAt === null && hydrationCleanup.blockedAt === null
@@ -5692,6 +5965,7 @@ export class ExactReviewQueue {
       const current = this.readStateSync();
       this.syncLegacyCompatibilitySync(current);
       this.pruneStalePublicationsSync(current, batchItemKeys, startedAt);
+      this.resolveHeldDeadLettersSync(current, startedAt);
       return { current, payloads, workflowCoverage, backfillShadows, hydrationCache };
     });
     let snapshot = maintenance.current;
@@ -5720,7 +5994,15 @@ export class ExactReviewQueue {
       exactReviewHeartbeatGraceMs(this.env),
       this.env,
     );
-    const recoveredParkedSnapshot = recoverParkedExactReviewItems(snapshot, startedAt, this.env);
+    const recoveredParkedSnapshot = recoverParkedExactReviewItems(
+      snapshot,
+      startedAt,
+      this.env,
+      (item) => {
+        item.revision = this.nextExactReviewItemRevisionSync(item.key, item.revision + 1);
+        this.recordLifecycleAdmission(item, item.decision, startedAt);
+      },
+    );
     const expiredSnapshot = expireExactReviewPublicationItems(
       snapshot,
       startedAt,
@@ -6111,7 +6393,7 @@ export class ExactReviewQueue {
     const targetTokenFor = (targetRepo: string) => {
       let token = targetTokens.get(targetRepo);
       if (!token) {
-        token = exactReviewTargetReadToken(this.env, targetRepo);
+        token = exactReviewTargetToken(this.env, targetRepo, "read");
         targetTokens.set(targetRepo, token);
       }
       return token;
@@ -6137,10 +6419,29 @@ export class ExactReviewQueue {
                 first && second && stableJson(first) === stableJson(second) ? second : null,
             };
           }
-          return {
-            ...candidate,
-            state: await exactReviewTargetItemState(token, candidate.decision, this.env),
-          };
+          const state = await exactReviewTargetItemState(token, candidate.decision, this.env);
+          if (
+            state.state === "open" &&
+            state.legacyIssueMayRepeat &&
+            (candidate.queueState === "parked"
+              ? parkedCandidate?.parkedReason === "maintainer_request_required"
+              : exactReviewScheduledLane(candidate.decision))
+          ) {
+            const { targetRepo, itemNumber } = candidate.decision;
+            const record = await this.directPublicationStore.readExportRecordAsync(
+              targetRepo.toLowerCase().replaceAll("/", "-"),
+              "items",
+              String(itemNumber),
+            );
+            return {
+              ...candidate,
+              state,
+              priorIssueReviewAt: !record?.deleted
+                ? completedIssueReviewAt(record?.content, targetRepo, itemNumber)
+                : undefined,
+            };
+          }
+          return { ...candidate, state };
         } catch (error) {
           const failure = exactReviewAdmissionFailure(error);
           console.warn("exact-review admission target check failed", {
@@ -6176,7 +6477,14 @@ export class ExactReviewQueue {
             event: "publication_terminal_check_failed",
             category: exactReviewDispatchFailure(error).failureClass,
           });
-          return { ...candidate, state: { state: "unavailable" as const } };
+          return {
+            ...candidate,
+            state: {
+              state: "unavailable" as const,
+              retryAt:
+                error instanceof GitHubRequestError ? error.rateLimitHint?.retryAt : undefined,
+            },
+          };
         }
       },
     );
@@ -6232,11 +6540,21 @@ export class ExactReviewQueue {
           : initialTargetAdmissions.get(item.decision.targetRepo);
       if (targetAdmission?.outcome === "terminal") {
         if (item.state === "parked" && exactReviewQueueHasCommandContext(item)) {
-          // Losing hosted/public eligibility is not an acknowledgement receipt
-          // or an explicit skip. Preserve the exhausted obligation without
-          // target credentials, finalizer dispatch, or a retry-budget reset.
-          item.parkedTerminalCheckedAt = checkedAt;
-          continue;
+          item.nonHostedSince ??= checkedAt;
+          if (checkedAt - item.nonHostedSince < EXACT_REVIEW_NON_HOSTED_COMMAND_RETENTION_MS) {
+            // Losing hosted/public eligibility is not an acknowledgement receipt
+            // or an explicit skip. Preserve the exhausted obligation without
+            // target credentials, finalizer dispatch, or a retry-budget reset,
+            // while the repository might become eligible again.
+            item.parkedTerminalCheckedAt = checkedAt;
+            continue;
+          }
+          // Its acknowledgement driver can no more write than the producer.
+          for (const driver of Object.values(checkedState.items)) {
+            const parked = driver.terminalFinalization?.parkedCommand;
+            if (parked?.itemKey === item.key && parked.revision === item.revision)
+              delete checkedState.items[driver.key];
+          }
         }
         this.terminalizeHostedTargetQueueItem(checkedState, item, checkedAt);
         terminalCompleted += 1;
@@ -6255,6 +6573,7 @@ export class ExactReviewQueue {
         item.updatedAt = checkedAt;
         continue;
       }
+      if (targetAdmission?.outcome === "public") item.nonHostedSince = undefined;
       if (item.state === "parked" && exactReviewQueueHasCommandContext(item)) {
         // Operator deletion/recovery remains forbidden. A stable target
         // observation may schedule only a separate, fenced acknowledgement driver.
@@ -6287,10 +6606,29 @@ export class ExactReviewQueue {
         terminalCompleted += 1;
         continue;
       }
+      const priorIssueReviewAt = "priorIssueReviewAt" in candidate && candidate.priorIssueReviewAt;
+      if (
+        priorIssueReviewAt &&
+        !item.terminalFinalization &&
+        !exactReviewQueueHasCommandContext(item)
+      ) {
+        if (item.state === "parked" && item.parkedReason === "maintainer_request_required") {
+          // Do not dispatch an old event: a fresh due nomination must spend ordinary capacity.
+          delete checkedState.items[item.key];
+          continue;
+        }
+        if (item.state === "pending" && exactReviewScheduledLane(item.decision))
+          item.decision = {
+            ...item.decision,
+            priorIssueReviewAt,
+            publicationPolicy: "record_comment_only",
+          };
+      }
       if (
         item.state === "pending" &&
         candidate.state.state === "open" &&
         candidate.state.maintainerRequestRequired &&
+        !priorIssueReviewAt &&
         !item.terminalFinalization &&
         exactReviewHoldApplies("maintainer_request_required", item.decision)
       ) {
@@ -6501,6 +6839,11 @@ export class ExactReviewQueue {
         item.updatedAt = checkedAt;
         continue;
       }
+      if (
+        targetAdmission?.outcome === "public" &&
+        this.settleReportlessCommand(checkedState, item, candidate.state, checkedAt)
+      )
+        continue;
       if (candidate.state.state === "terminal") {
         delete checkedState.items[item.key];
         terminalPublications += 1;
@@ -6676,6 +7019,18 @@ export class ExactReviewQueue {
         });
         continue;
       }
+      if (item.terminalFinalization?.disposition === "review_completed_routed") {
+        try {
+          await this.refreshCompletedReviewHold(
+            item,
+            checkedState,
+            hostedTargetMetadataToken,
+            targetTokenFor,
+          );
+        } catch {
+          console.warn("completed_review_hold_refresh_failed");
+        }
+      }
       try {
         await dispatchClawsweeperItem({
           env: this.env,
@@ -6784,31 +7139,104 @@ export class ExactReviewQueue {
     return this.ready;
   }
 
+  // No report exists when a producer stops at closed-item admission. Use the
+  // live target and the fenced command obligation, never the historical archive.
+  private settleReportlessCommand(
+    state: ExactReviewQueueState,
+    item: ExactReviewQueueItem,
+    live: ExactReviewTargetItemState,
+    now: number,
+    retryAt = now + EXACT_REVIEW_ADMISSION_INTERVAL_MS,
+  ) {
+    const revision = exactReviewPublicationRevision(item.decision);
+    if (!revision || item.terminalFinalization || !isReportlessCommand(item)) return false;
+    this.storage.transactionSync(() => {
+      const producer = item.decision.publication!.producerDecision;
+      const occupied =
+        live.state === "open" ? state.items[exactReviewItemKey(producer)] : undefined;
+      const distinct =
+        occupied && !exactReviewCommandObligationSurvives(producer, occupied.decision);
+      if (
+        live.state === "unavailable" ||
+        (distinct &&
+          occupied.state !== "parked" &&
+          !exactReviewDecisionHasCommandContext(occupied.decision)) ||
+        revision.sourceRevision < this.publicationHeadRevisionSync(revision.targetKey)
+      ) {
+        // An unrelated running review cannot carry this command. Keep it available
+        // for recovery. The stale-publication pruner handles verified successors.
+        item.nextAttemptAt = Math.max(
+          item.nextAttemptAt,
+          retryAt,
+          live.state === "unavailable" ? (live.retryAt ?? 0) : 0,
+          now + EXACT_REVIEW_ADMISSION_INTERVAL_MS,
+        );
+        item.backoffReason = "admission_retry";
+        item.updatedAt = now;
+        this.writeStateSync(state);
+        return;
+      }
+      const projection = this.recordLifecycleAdmission(item, item.decision, now);
+      let disposition = projection.terminalDisposition?.kind;
+      let refreshed = false;
+      if (!disposition || disposition === "requeue") {
+        if (occupied) {
+          // A matching command already has an owner. Preserve other commands and parked budgets.
+          disposition = distinct ? "superseded" : "requeue";
+        } else if (live.state === "open") {
+          refreshExactReviewPublicationItem(state, item, now, this.env, this.itemRevisionAllocator);
+          disposition = "requeue";
+          refreshed = true;
+        } else {
+          disposition = live.disposition;
+        }
+      }
+      this.recordLifecycleTerminalDispositionSync(
+        projection,
+        disposition,
+        now,
+        state,
+        undefined,
+        false,
+      );
+      if (!refreshed) delete state.items[item.key];
+      this.writeStateSync(state);
+      this.incrementQueueMetricsSync(
+        refreshed
+          ? { publicationRefreshed: 1 }
+          : { publicationCompleted: 1, publicationSuperseded: 1 },
+      );
+    });
+    return true;
+  }
+
   private async terminalizePublicationCandidates(
     candidates: Array<Pick<ExactReviewQueueItem, "key" | "revision" | "decision">>,
     options: { apply?: boolean; legacyReconciliation?: "v1" | "state_batch_v2" } = {},
     hostedTargetMetadataToken = exactReviewHostedTargetMetadataTokenSource(this.env),
   ) {
-    const ordinaryCandidates = candidates.filter(
-      (item) => !exactReviewDecisionHasCommandContext(item.decision.publication!.producerDecision),
+    const probeCandidates = candidates.filter(
+      (item) =>
+        !exactReviewDecisionHasCommandContext(item.decision.publication!.producerDecision) ||
+        (!options.legacyReconciliation && options.apply !== false && isReportlessCommand(item)),
     );
-    if (!ordinaryCandidates.length) return [];
+    if (!probeCandidates.length) return [];
 
     const targetAdmissions = await this.hostedTargetAdmissions(
-      ordinaryCandidates.map((item) => item.decision.targetRepo),
+      probeCandidates.map((item) => item.decision.targetRepo),
       hostedTargetMetadataToken,
     );
     const targetTokens = new Map<string, Promise<string>>();
     const targetTokenFor = (targetRepo: string) => {
       let token = targetTokens.get(targetRepo);
       if (!token) {
-        token = exactReviewTargetReadToken(this.env, targetRepo);
+        token = exactReviewTargetToken(this.env, targetRepo, "read");
         targetTokens.set(targetRepo, token);
       }
       return token;
     };
     const liveStates = await mapWithConcurrency(
-      ordinaryCandidates,
+      probeCandidates,
       EXACT_REVIEW_ADMISSION_LIVE_CHECK_CONCURRENCY,
       async (candidate) => {
         const hostedAdmission = targetAdmissions.get(candidate.decision.targetRepo);
@@ -6834,7 +7262,15 @@ export class ExactReviewQueue {
             event: "publication_terminal_check_failed",
             category: exactReviewDispatchFailure(error).failureClass,
           });
-          return { ...candidate, hostedAdmission, state: { state: "unavailable" as const } };
+          return {
+            ...candidate,
+            hostedAdmission,
+            state: {
+              state: "unavailable" as const,
+              retryAt:
+                error instanceof GitHubRequestError ? error.rateLimitHint?.retryAt : undefined,
+            },
+          };
         }
       },
     );
@@ -6878,7 +7314,6 @@ export class ExactReviewQueue {
         (item.state !== "pending" && (!options.legacyReconciliation || item.state !== "parked")) ||
         !exactReviewQueueIsPublication(item) ||
         item.terminalFinalization ||
-        exactReviewDecisionHasCommandContext(item.decision.publication!.producerDecision) ||
         batchOwnership.itemKeys.includes(item.key) ||
         (options.legacyReconciliation === "v1" &&
           !exactReviewLegacyTerminalPublicationCandidate(item, legacyAuthorityByTarget!)) ||
@@ -6887,11 +7322,28 @@ export class ExactReviewQueue {
             item,
             legacyStateBatchAuthorityByTarget!,
             this.publicationHeadRevisionSync(item.decision.publication!.itemKey.toLowerCase()),
-          )) ||
-        (candidate.hostedAdmission?.outcome !== "terminal" && candidate.state.state !== "terminal")
+          ))
       ) {
         continue;
       }
+      if (exactReviewDecisionHasCommandContext(item.decision.publication!.producerDecision)) {
+        if (options.legacyReconciliation || options.apply === false || !isReportlessCommand(item))
+          continue;
+        if (candidate.hostedAdmission?.outcome !== "terminal") {
+          this.settleReportlessCommand(
+            checkedState,
+            item,
+            candidate.state,
+            checkedAt,
+            candidate.hostedAdmission?.retryAt,
+          );
+          continue;
+        }
+        // The repository lost hosted eligibility. Retire locally through the
+        // same path as other publications, without issuing a target credential.
+      }
+      if (candidate.hostedAdmission?.outcome !== "terminal" && candidate.state.state !== "terminal")
+        continue;
       if (options.apply !== false && candidate.hostedAdmission?.outcome === "terminal") {
         this.recordHostedTargetTerminal(item, checkedAt);
       }
@@ -7004,28 +7456,30 @@ export class ExactReviewQueue {
     // Guarded cleanup and fresh recovery also refuse a target while another
     // publication of it is queued (`<target>@publish:...`). Read those keys by
     // primary-key range so inventory reports the same fence the queue enforces.
-    const activeKeys = new Set(
-      keys.length
-        ? Array.from(
-            this.storage.sql.exec(
-              `SELECT item_key FROM ${EXACT_REVIEW_QUEUE_ITEM_TABLE}
-          WHERE item_key IN (SELECT value FROM json_each(?))
-         UNION
-         SELECT item.item_key FROM json_each(?) AS target
-           JOIN ${EXACT_REVIEW_QUEUE_ITEM_TABLE} AS item
-             ON item.item_key >= target.value || '@' AND item.item_key < target.value || 'A'`,
-              JSON.stringify(keys),
-              JSON.stringify(targets),
-            ) as Iterable<{ item_key: string }>,
-            (row) => row.item_key,
-          )
-        : [],
-    );
+    // A parked review is a hold, not running work: guarded cleanup ignores it.
+    const activeRows = keys.length
+      ? (Array.from(
+          this.storage.sql.exec(
+            `SELECT item_key, json_extract(item_json, '$.state') = 'parked' AS parked
+               FROM ${EXACT_REVIEW_QUEUE_ITEM_TABLE}
+              WHERE item_key IN (SELECT value FROM json_each(?))
+             UNION
+             SELECT item.item_key, 0 FROM json_each(?) AS target
+               JOIN ${EXACT_REVIEW_QUEUE_ITEM_TABLE} AS item
+                 ON item.item_key >= target.value || '@' AND item.item_key < target.value || 'A'`,
+            JSON.stringify(keys),
+            JSON.stringify(targets),
+          ),
+        ) as Array<{ item_key: string; parked: number }>)
+      : [];
+    const activeKeys = new Set(activeRows.map((row) => row.item_key));
+    const parkedKeys = new Set(activeRows.filter((row) => row.parked).map((row) => row.item_key));
     return json({
       ok: true,
       dead_letters: candidates.map(({ row, item, recovery }) => {
         const activePublication = item && activeKeys.has(item.key);
-        const activeRecovery = recovery && activeKeys.has(recovery.key);
+        const parkedRecovery = recovery && parkedKeys.has(recovery.key);
+        const activeRecovery = recovery && activeKeys.has(recovery.key) && !parkedRecovery;
         const activeTarget =
           recovery &&
           [...activeKeys].some((key) => key !== item?.key && key.startsWith(`${recovery.key}@`));
@@ -7039,9 +7493,11 @@ export class ExactReviewQueue {
                 ? "fresh_review_already_active"
                 : activeTarget
                   ? "target_item_active"
-                  : !isExactReviewQueueTargetEnabled(recovery.decision, this.env)
-                    ? "target_not_enabled"
-                    : "eligible";
+                  : parkedRecovery
+                    ? "fresh_review_parked"
+                    : !isExactReviewQueueTargetEnabled(recovery.decision, this.env)
+                      ? "target_not_enabled"
+                      : "eligible";
         return {
           ...row,
           item,
@@ -7241,15 +7697,20 @@ export class ExactReviewQueue {
         const recovery = item ? exactReviewFreshRecoveryFromPublicationItem(item) : null;
         const aliases = recoveryAliases?.get(id);
         const canonicalTarget = recoveryTargets?.get(id);
+        const recordedHead = recovery?.decision.sourceHeadSha?.toLowerCase();
+        const liveHead = canonicalTarget?.sourceHeadSha;
         const canonicalDecision =
           recovery && canonicalTarget
             ? exactReviewDecisionFrom({
-                ...recovery.decision,
+                // An older head never reviews again. As for a queued command
+                // after a push, the review moves to the live head, where
+                // admission decides whether it runs or holds.
+                ...(recordedHead && liveHead && recordedHead !== liveHead
+                  ? exactReviewDecisionAtLiveHead(recovery.decision, liveHead)
+                  : recovery.decision),
                 targetRepo: canonicalTarget.repo,
                 itemNumber: canonicalTarget.number,
-                ...(canonicalTarget.sourceHeadSha
-                  ? { sourceHeadSha: canonicalTarget.sourceHeadSha }
-                  : {}),
+                ...(liveHead ? { sourceHeadSha: liveHead } : {}),
               })
             : recovery?.decision;
         const canonicalKey = canonicalDecision ? exactReviewItemKey(canonicalDecision) : null;
@@ -7269,8 +7730,7 @@ export class ExactReviewQueue {
             (!canonicalTarget ||
               !aliases?.has(recovery.key.toLowerCase()) ||
               !aliases.has(canonicalKey.toLowerCase()) ||
-              (Boolean(recovery.decision.sourceHeadSha) &&
-                canonicalTarget.sourceHeadSha !== recovery.decision.sourceHeadSha) ||
+              (Boolean(recordedHead) && !liveHead) ||
               aliasConflict)) ||
           (guarded &&
             exactReviewQueueActiveReviewCount(state) + recovered >=
@@ -7377,10 +7837,14 @@ export class ExactReviewQueue {
           if (recovery && !aliases.has(recovery.key.toLowerCase())) return true;
           return (
             Boolean(item && state.items[item.key]) ||
-            Object.values(state.items).some((active) =>
-              aliases.has(
-                `${active.decision.targetRepo}#${active.decision.itemNumber}`.toLowerCase(),
-              ),
+            Object.values(state.items).some(
+              (active) =>
+                // A parked review is a hold that keeps its own lifecycle, not
+                // running work; a queued or parked publication still fences.
+                (active.state !== "parked" || exactReviewQueueIsPublication(active)) &&
+                aliases.has(
+                  `${active.decision.targetRepo}#${active.decision.itemNumber}`.toLowerCase(),
+                ),
             )
           );
         });
@@ -8345,21 +8809,48 @@ export class ExactReviewQueue {
       const producer = current.decision.publication!.producerDecision;
       if (hasCommand(producer)) {
         const successor = successors.get(currentRevision.targetKey);
-        if (
-          this.publicationSupersedeSafety(current).acknowledgement_unavailable_reason !==
-          "terminal_missing"
-        )
+        const unavailableReason =
+          this.publicationSupersedeSafety(current).acknowledgement_unavailable_reason;
+        const expired = now - current.createdAt >= EXACT_REVIEW_STALE_PUBLICATION_ACK_WAIT_MS;
+        if (unavailableReason === "lifecycle_requeued") {
+          // The requeued revision already carries the command; drop this row.
+          if (!expired) continue;
+          delete state.items[current.key];
+          changed += 1;
           continue;
+        }
+        if (unavailableReason !== "terminal_missing") continue;
         const evidence = this.publicationSuccessorEvidence(
           current,
           successor,
           newestByTarget.get(currentRevision.targetKey)!,
         );
-        if (evidence.state !== "verified" || !evidence.admission) continue;
-        const requeue = exactReviewCommandObligationSurvives(producer, {
-          commandStatusMarker: evidence.admission.statusMarker ?? undefined,
-          statusCommentId: evidence.admission.statusCommentId ?? undefined,
-        });
+        let requeue: boolean;
+        if (evidence.state === "verified" && evidence.admission) {
+          requeue = exactReviewCommandObligationSurvives(producer, {
+            commandStatusMarker: evidence.admission.statusMarker ?? undefined,
+            statusCommentId: evidence.admission.statusCommentId ?? undefined,
+          });
+        } else if (expired) {
+          // Unproven evidence does not resolve later. Leave the command to any
+          // newer queued publication that carries it; otherwise settle it.
+          requeue = Object.values(state.items).some((other) => {
+            const otherRevision =
+              other.key !== current.key && exactReviewQueueIsPublication(other)
+                ? exactReviewPublicationRevision(other.decision)
+                : null;
+            return (
+              otherRevision?.targetKey === currentRevision.targetKey &&
+              otherRevision.sourceRevision > currentRevision.sourceRevision &&
+              exactReviewCommandObligationSurvives(
+                producer,
+                other.decision.publication!.producerDecision,
+              )
+            );
+          });
+        } else {
+          continue;
+        }
         this.recordLifecycleTerminalDispositionSync(
           exactReviewTerminalFinalizationProjection(current, current.revision),
           requeue ? "requeue" : "superseded",
@@ -8812,6 +9303,7 @@ export class ExactReviewQueue {
     requestedSize: number,
     leaseSize: number,
     probedPairs: ReadonlySet<string> | null = null,
+    claiming = false,
   ) {
     // The outer comparison charges one publisher slot for the whole batch. The
     // shared helper counts candidate rows, so widen only its scan window by
@@ -8822,6 +9314,12 @@ export class ExactReviewQueue {
       ...this.supersededPublicationItemKeysSync(state),
     ]);
     for (const item of Object.values(state.items)) {
+      // Reportless commands belong to the departure probe even when an older
+      // runner asks for a compatible direct claim before the first alarm.
+      if (claiming && isReportlessCommand(item)) {
+        excludedItemKeys.add(item.key);
+        continue;
+      }
       // Apply the departure fence before admission consumes its bounded scan.
       if (
         probedPairs &&
@@ -9967,6 +10465,19 @@ export class ExactReviewQueue {
     );
   }
 
+  // When a deferred requeue leaves its command, an exhausted source-drift
+  // budget means the breaker refused the held continuation (an admitted command
+  // or organic event resets the counter). The command still ends superseded,
+  // but its status explains the drift limit instead of a newer review.
+  private sourceDriftBudgetExhaustedSync(decision: ExactReviewDecision, now: number): boolean {
+    const limit = exactReviewSourceDriftRequeueLimit(this.env);
+    return (
+      limit > 0 &&
+      (this.reviewLoopStore.sourceDriftLoopSync(exactReviewLoopItemKey(decision), now)
+        ?.consecutive ?? 0) >= limit
+    );
+  }
+
   private transitionCommandRevision(
     state: ExactReviewQueueState,
     item: ExactReviewQueueItem,
@@ -10256,6 +10767,7 @@ export class ExactReviewQueue {
       requestedSize,
       leaseSize,
       probedPairs,
+      true,
     );
   }
 
@@ -10398,7 +10910,14 @@ export class ExactReviewQueue {
     );
   }
 
-  private recordLifecycleDirectPublication({ validated, owned, accepted, now, publicationPath }) {
+  private recordLifecycleDirectPublication({
+    validated,
+    owned,
+    accepted,
+    now,
+    publicationPath,
+    producerRunId,
+  }) {
     const sourceDecision = owned?.decision.publication
       ? owned.decision.publication.producerDecision
       : (owned?.leaseDecision ?? owned?.decision);
@@ -10461,9 +10980,15 @@ export class ExactReviewQueue {
     const effect = exactReviewGithubEffect(validated.operations);
     if (effect)
       this.lifecycleProjectionStore.recordGithubEffect({ ...identity, ...effect, observedAt: now });
+    const report =
+      (commandOriginated || existingProjection?.admission.commandOriginated) &&
+      validated.operations.find((op) => op.section === "items" && op.content);
+    const reviewHeadSha = report && frontMatterValue(report.content, "pull_head_sha");
     this.lifecycleProjectionStore.recordCanonicalReceipt({
       ...identity,
       outcome: accepted.outcome,
+      producerRunId,
+      reviewHeadSha: reviewHeadSha || undefined,
       receiptId: `${publicationPath === "batch" ? "batch" : "direct-v2"}:${validated.fenceKey}:${validated.revision}:${accepted.outcome}`,
       observedAt: now,
     });
@@ -10623,6 +11148,8 @@ export class ExactReviewQueue {
     try {
       const projection = this.lifecycleProjectionStore.recordCanonicalReceipt({
         ...identity,
+        reviewHeadSha: typeof body.review_head_sha === "string" ? body.review_head_sha : undefined,
+        producerRunId: typeof body.producer_run_id === "string" ? body.producer_run_id : undefined,
         outcome,
         receiptId,
         observedAt: Date.now(),
@@ -10669,15 +11196,40 @@ export class ExactReviewQueue {
           observedAt: now,
           operationComplete: true,
         });
-        // Preserve a committed requeue without a receipt, plus f7's ordering
-        // rule for a matching receipt followed by a later terminal outcome.
+        if (result.duplicate) return result;
+        if (terminal?.kind === "requeue") {
+          // A retry can keep the same revision. Only its own routed publication
+          // may finish it; a delayed receipt from the failed run cannot.
+          const owner = this.readItemSync(identity.fenceKey);
+          const publication = owner?.leaseDecision?.publication;
+          const direct = publication?.directLifecycle;
+          const kind = direct?.plan.kind;
+          const prefix =
+            kind === "router"
+              ? "router-direct"
+              : kind === "router_deferred_coverage"
+                ? "router-direct-proof"
+                : kind === "router_not_required"
+                  ? "router-direct-not-required"
+                  : null;
+          if (
+            !publication ||
+            !prefix ||
+            direct?.receiptOutcome === "superseded" ||
+            owner?.state !== "leased" ||
+            owner.leaseRevision !== identity.revision ||
+            (owner.claimedAt ?? 0) <= terminal.observedAt ||
+            (owner.leaseExpiresAt ?? 0) <= now ||
+            outcome !== (kind === "router_not_required" ? "not_required" : "durable") ||
+            receiptId !== `${prefix}:${publication.producerRunId}:${publication.producerRunAttempt}`
+          )
+            return result;
+        }
         if (
-          result.duplicate ||
-          terminal?.kind === "requeue" ||
-          (receipt &&
-            terminal &&
-            terminal.kind !== "review_completed_routed" &&
-            terminal.observedAt >= receipt.observedAt)
+          receipt &&
+          terminal &&
+          terminal.kind !== "review_completed_routed" &&
+          terminal.observedAt >= receipt.observedAt
         ) {
           return result;
         }
@@ -10779,11 +11331,14 @@ export class ExactReviewQueue {
     state,
     projection,
     terminalDisposition,
+    sourceDriftExhausted = false,
     now,
   }: {
     state: ExactReviewQueueState;
     projection: ExactReviewLifecycleProjection;
     terminalDisposition?: Exclude<LifecycleTerminalDisposition, "requeue"> | null;
+    /** Names the source-drift breaker as the cause of a policy_noop veto. */
+    sourceDriftExhausted?: boolean;
     now: number;
   }) {
     const identity: ExactReviewLifecycleProjectionIdentity = {
@@ -10836,7 +11391,9 @@ export class ExactReviewQueue {
       updatedAt: now,
       nextAttemptAt: now,
       attempts: 0,
-      terminalFinalization: exactReviewTerminalFinalization(disposition, identity),
+      terminalFinalization: exactReviewTerminalFinalization(disposition, identity, {
+        sourceDriftExhausted,
+      }),
     };
     return true;
   }
@@ -11085,7 +11642,11 @@ export class ExactReviewQueue {
           metadataToken,
         );
         if (targetAdmission.outcome === "public") {
-          const token = await exactReviewTargetReadToken(this.env, producer.decision.targetRepo);
+          const token = await exactReviewTargetToken(
+            this.env,
+            producer.decision.targetRepo,
+            "read",
+          );
           target = await exactReviewClosedCommandTarget(token, producer.decision, this.env);
           // A visibility change during the item read cannot authorize a PATCH.
           targetAdmission = await this.hostedTargetAdmission(
@@ -11176,6 +11737,11 @@ export class ExactReviewQueue {
         terminal_disposition: finalization.disposition,
         status_state: finalization.statusState,
         status_detail: finalization.statusDetail,
+        review_run_id:
+          result.allowed && finalization.disposition === "review_completed_routed"
+            ? result.projection.canonicalReceipts.find((receipt) => receipt.outcome === "accepted")
+                ?.producerRunId
+            : undefined,
         ...(result.attemptId ? { attempt_id: result.attemptId } : {}),
         version: result.projection.version,
       });
@@ -11481,14 +12047,18 @@ export class ExactReviewQueue {
       const operation = typeof operationId === "string" ? operationId : undefined;
       const result = this.storage.transactionSync(() => {
         const state = this.readStateSync();
+        const redirected =
+          kind === "requeue"
+            ? this.recordedRequeueLeavesCommandSync(state, identity, operation, now)
+            : null;
         return this.recordLifecycleTerminalDispositionSync(
           identity,
-          kind === "requeue" && this.recordedRequeueLeavesCommandSync(state, identity, operation)
-            ? "superseded"
-            : kind,
+          redirected ? "superseded" : kind,
           now,
           state,
           operation,
+          true,
+          redirected?.sourceDriftExhausted ?? false,
         );
       });
       await this.scheduleNext(this.readStateSync(), now);
@@ -11513,21 +12083,25 @@ export class ExactReviewQueue {
     state: ExactReviewQueueState,
     identity: ExactReviewLifecycleProjectionIdentity,
     operationId: string | undefined,
-  ) {
+    now: number,
+  ): { sourceDriftExhausted: boolean } | null {
     const recorded = operationId
       ? this.lifecycleProjectionStore
           .read(identity.canonicalTargetKey, identity.fenceKey, identity.revision)
           ?.terminalOperationIds.find((entry) => entry.operationId === operationId)
       : undefined;
-    if (recorded) return recorded.kind === "superseded";
+    // A replay keeps its first answer; its driver already exists.
+    if (recorded) return recorded.kind === "superseded" ? { sourceDriftExhausted: false } : null;
     const item = state.items[identity.fenceKey];
-    return Boolean(
-      item &&
+    const decision = item?.leaseDecision ?? item?.decision;
+    return item &&
+      decision &&
       item.revision === identity.revision &&
       !item.terminalFinalization &&
       exactReviewQueueIsPublication(item) &&
-      this.deferredRequeueLeavesCommandSync(item.leaseDecision ?? item.decision),
-    );
+      this.deferredRequeueLeavesCommandSync(decision)
+      ? { sourceDriftExhausted: this.sourceDriftBudgetExhaustedSync(decision, now) }
+      : null;
   }
 
   private recordLifecycleTerminalDispositionSync(
@@ -11537,6 +12111,7 @@ export class ExactReviewQueue {
     state = this.readStateSync(),
     operationId?: string,
     persist = true,
+    sourceDriftExhausted = false,
   ) {
     const result = this.lifecycleProjectionStore.recordTerminalDispositionSync({
       ...identity,
@@ -11554,6 +12129,7 @@ export class ExactReviewQueue {
             state,
             projection: result.projection,
             terminalDisposition: kind,
+            sourceDriftExhausted,
             now,
           });
     const receiptRemoved = this.removeTerminalizedLifecycleQueueItem(state, identity);
@@ -11581,26 +12157,39 @@ export class ExactReviewQueue {
       };
     }
     const completedRevision = item.revision;
-    const decision: ExactReviewDecision = {
-      ...publication.producerDecision,
-      sourceAction:
-        publication.producerDecision.sourceAction === FAILED_REVIEW_SHARD_RECOVERY_SOURCE_ACTION ||
-        publication.producerDecision.sourceAction === "command_proof_result"
-          ? publication.producerDecision.sourceAction
-          : EXACT_REVIEW_SOURCE_DRIFT_REQUEUE_SOURCE_ACTION,
-      supersedesInProgress: true,
-    };
+    const decision = requeuedProducerDecision(
+      publication,
+      EXACT_REVIEW_SOURCE_DRIFT_REQUEUE_SOURCE_ACTION,
+    );
     // The successor is the same automatic source-drift generation that /enqueue
     // admits, so the same loop breaker applies. Without it, a review whose own
-    // writes keep moving updated_at would requeue itself forever.
+    // writes keep moving updated_at would requeue itself forever. A command
+    // continuation counts too: carrying the command's context does not make a
+    // self-feeding requeue new input.
     const loopKey = exactReviewLoopItemKey(decision);
     const sourceDriftRequeueLimit = exactReviewSourceDriftRequeueLimit(this.env);
     const sourceDriftLoopCounted =
-      sourceDriftRequeueLimit > 0 && exactReviewSourceDriftLoopCounted(decision);
-    const parksSourceDriftLoop =
+      sourceDriftRequeueLimit > 0 && exactReviewSourceDriftGeneration(decision);
+    const sourceDriftLoopExhausted =
       sourceDriftLoopCounted &&
       (this.reviewLoopStore.sourceDriftLoopSync(loopKey, now)?.consecutive ?? 0) >=
         sourceDriftRequeueLimit;
+    if (sourceDriftLoopExhausted && exactReviewDecisionHasCommandContext(decision)) {
+      // A parked command would leave its status open with no terminal path.
+      // End this generation instead: the caller finalizes the command with a
+      // deterministic policy veto, and the next explicit command or organic
+      // event resets the counter through ordinary admission.
+      delete state.items[item.key];
+      return {
+        requeued: false,
+        retried: false,
+        refreshed: false,
+        parked: false,
+        deadLetter: undefined,
+        sourceDriftCommandVetoed: true,
+      };
+    }
+    const parksSourceDriftLoop = sourceDriftLoopExhausted;
     // This is a new review revision, not a replay of the direct receipt. The
     // old fenced projection retains its requeue terminal fact while the new
     // item receives fresh admission and claim facts when it is dispatched.
@@ -12167,6 +12756,8 @@ export class ExactReviewQueue {
       });
     }
     for (const [column, definition] of [
+      ["receipt_comment_id", "INTEGER"],
+      ["receipt_due_at", "INTEGER"],
       ["superseded_lease_id", "TEXT"],
       [
         "superseded_run_attempt",
@@ -12195,6 +12786,10 @@ export class ExactReviewQueue {
         );
       }
     }
+    this.storage.sql.exec(
+      `CREATE INDEX IF NOT EXISTS exact_review_queue_supersession_receipts_due
+         ON ${EXACT_REVIEW_QUEUE_SUPERSESSION_TABLE} (receipt_due_at) WHERE receipt_due_at IS NOT NULL`,
+    );
     this.storage.sql.exec(
       `CREATE INDEX IF NOT EXISTS exact_review_queue_supersessions_at
          ON ${EXACT_REVIEW_QUEUE_SUPERSESSION_TABLE} (superseded_at, item_key)`,
@@ -12925,6 +13520,8 @@ export class ExactReviewQueue {
       scheduled_feed: {
         target_rate_per_hour: exactReviewScheduledRatePerHour(this.env, "global"),
         enqueue_replay: "scheduled_disposition_v1",
+        advisory_publication: "record_comment_only_v1",
+        stale_pr_publication: "stale_pr_only_v1",
       },
       manual_publication: {
         policy: RECORD_COMMENT_ONLY,
@@ -13367,6 +13964,217 @@ export class ExactReviewQueue {
     );
   }
 
+  private async refreshCompletedReviewHold(
+    driver: ExactReviewQueueItem,
+    state: ExactReviewQueueState,
+    metadataToken: HostedTargetMetadataToken,
+    readTokenFor: (repo: string) => Promise<string>,
+  ) {
+    const { canonicalTargetKey, fenceKey, revision } = exactReviewTerminalFinalizationProjection(
+      driver,
+      driver.revision,
+    );
+    const projection = this.lifecycleProjectionStore.read(canonicalTargetKey, fenceKey, revision);
+    if (
+      projection?.terminalDisposition?.kind !== "review_completed_routed" ||
+      commandAcknowledgementState(projection) !== "pending"
+    )
+      return;
+    const receipt = projection.canonicalReceipts.find((entry) => entry.outcome === "accepted");
+    if (!receipt?.reviewHeadSha) return;
+
+    // The same single-flight alarm that settles superseded receipts dispatches
+    // all review leases. Include owners selected in this dispatch batch and
+    // finish the edit before a later alarm can admit another writer.
+    const targetKey = canonicalTargetKey.toLowerCase();
+    for (const key of Object.keys(state.items)) {
+      if (key.toLowerCase() !== targetKey) continue;
+      const owner = state.items[key]!;
+      const decision = owner.leaseDecision ?? owner.decision;
+      if (
+        (owner.state === "leased" || owner.state === "dispatching") &&
+        !exactReviewDecisionHasCommandContext(decision) &&
+        decision.sourceAction !== EXACT_REVIEW_ARTIFACT_PUBLISH_SOURCE_ACTION
+      )
+        return;
+    }
+    const { targetRepo, itemNumber } = driver.decision;
+    if (
+      this.targetAppCircuitRetryAtSync(targetRepo, Date.now()) > Date.now() ||
+      (await this.hostedTargetAdmission(targetRepo, metadataToken)).outcome !== "public"
+    )
+      return;
+    const token = await readTokenFor(targetRepo);
+    const edit = await completedReviewHoldEdit(
+      {
+        targetRepo,
+        itemNumber,
+        githubJson: (req) => githubTokenJson({ body: undefined, ...req, env: this.env, token }),
+      },
+      receipt.reviewHeadSha,
+      projection.admission.triggeredAt ?? projection.admission.admittedAt,
+      receipt.producerRunId
+        ? `https://github.com/${CLAWSWEEPER_REVIEW_REPO}/actions/runs/${receipt.producerRunId}`
+        : "",
+    );
+    if (edit) await this.writeReviewReceipt(targetRepo, edit, metadataToken, { driver });
+  }
+
+  private async processSupersededReviewReceipts(
+    now: number,
+    metadataToken: HostedTargetMetadataToken,
+  ) {
+    for (let index = 0; index < EXACT_REVIEW_ADMISSION_LIVE_CHECK_CONCURRENCY; index++) {
+      // A newer status fence may retire another receipt while this alarm awaits GitHub.
+      const row = Array.from(
+        this.storage.sql.exec(
+          `SELECT audit_id, item_key, superseded_run_id, receipt_comment_id
+         FROM ${EXACT_REVIEW_QUEUE_SUPERSESSION_TABLE}
+         WHERE receipt_due_at <= ? ORDER BY receipt_due_at, audit_id LIMIT 1`,
+          now,
+        ),
+      )[0] as
+        | {
+            audit_id: string;
+            item_key: string;
+            superseded_run_id: string;
+            receipt_comment_id: number;
+          }
+        | undefined;
+      if (!row) return;
+      const itemSuffix = row.item_key.lastIndexOf("#");
+      const targetRepo = row.item_key.slice(0, itemSuffix);
+      const retryAt = Date.now() + DEFAULT_EXACT_REVIEW_RETRY_MS;
+      let next: number | null = null;
+      try {
+        // Only this single-flight alarm dispatches a new review lease. Finish
+        // the edit before dispatch, and yield to an already dispatched owner.
+        const current = this.readItemSync(row.item_key);
+        const circuit = this.targetAppCircuitRetryAtSync(targetRepo, Date.now());
+        if (
+          current?.state === "dispatching" ||
+          current?.state === "leased" ||
+          circuit > Date.now()
+        ) {
+          next = Math.max(retryAt, circuit);
+        } else {
+          next = await this.deliverSupersededReviewReceipt(
+            targetRepo,
+            Number(row.item_key.slice(itemSuffix + 1)),
+            row.receipt_comment_id,
+            row.superseded_run_id,
+            metadataToken,
+          );
+        }
+      } catch (error) {
+        const failedAt = Date.now();
+        const throttle = exactReviewGithubTargetAppObservation(error, targetRepo, failedAt);
+        if (throttle) {
+          const state = this.readStateSync();
+          applyExactReviewGithubCredentialCircuits(state, [throttle]);
+          this.writeStateSync(state);
+        }
+        if (
+          !(
+            error instanceof GitHubRequestError && [403, 404, 410, 422].includes(error.status ?? 0)
+          ) ||
+          throttle
+        ) {
+          next = Math.max(retryAt, throttle?.retryAt ?? 0);
+        }
+        console.warn("superseded_review_receipt_failed", {
+          retry: next !== null,
+        });
+      }
+      this.storage.sql.exec(
+        `UPDATE ${EXACT_REVIEW_QUEUE_SUPERSESSION_TABLE} SET receipt_due_at = ?
+         WHERE audit_id = ? AND receipt_due_at IS NOT NULL`,
+        next === null ? null : Math.max(next, retryAt),
+        row.audit_id,
+      );
+    }
+  }
+
+  private async deliverSupersededReviewReceipt(
+    targetRepo: string,
+    itemNumber: number,
+    commentId: number,
+    runId: string,
+    metadataToken: HostedTargetMetadataToken,
+  ): Promise<number | null> {
+    const admission = await this.hostedTargetAdmission(targetRepo, metadataToken);
+    if (admission.outcome === "terminal") return null;
+    if (admission.outcome === "retryable")
+      return admission.retryAt ?? Date.now() + DEFAULT_EXACT_REVIEW_RETRY_MS;
+    const token = await exactReviewTargetToken(this.env, targetRepo, "write");
+    const request = {
+      env: this.env,
+      token,
+      path: `/repos/${targetRepo}/issues/comments/${commentId}`,
+      errorLabel: "superseded automatic review receipt",
+    };
+    const comment = objectValue(await githubTokenJson({ ...request, body: undefined }));
+    const body = supersededAcknowledgementBody(
+      comment,
+      targetRepo,
+      itemNumber,
+      commentId,
+      `https://github.com/${CLAWSWEEPER_REVIEW_REPO}/actions/runs/${runId}`,
+    );
+    if (body === null) return null;
+    return this.writeReviewReceipt(targetRepo, { id: commentId, body }, metadataToken, { token });
+  }
+
+  private retireSupersededReceiptWrites(itemKey: string, commentId: number) {
+    // A new owner can use the same run URL as a superseded Actions attempt.
+    this.storage.sql.exec(
+      `UPDATE ${EXACT_REVIEW_QUEUE_SUPERSESSION_TABLE} SET receipt_due_at = NULL
+       WHERE receipt_due_at IS NOT NULL AND receipt_comment_id = ? AND item_key = ? COLLATE NOCASE`,
+      commentId,
+      itemKey,
+    );
+  }
+
+  private async writeReviewReceipt(
+    targetRepo: string,
+    edit: { id: number; body: string },
+    metadataToken: HostedTargetMetadataToken,
+    writer: { token: string } | { driver: ExactReviewQueueItem },
+  ): Promise<number | null> {
+    const live = await this.hostedTargetAdmission(targetRepo, metadataToken);
+    if (live.outcome === "terminal") return null;
+    if (live.outcome === "retryable")
+      return live.retryAt ?? Date.now() + DEFAULT_EXACT_REVIEW_RETRY_MS;
+    const writeToken =
+      "token" in writer
+        ? writer.token
+        : await exactReviewTargetToken(this.env, targetRepo, "write");
+    if ("driver" in writer) {
+      const { driver } = writer;
+      const current = this.readItemSync(driver.key);
+      if (
+        current?.state !== "dispatching" ||
+        current.leaseId !== driver.leaseId ||
+        current.terminalFinalization?.disposition !== "review_completed_routed"
+      )
+        return null;
+      this.retireSupersededReceiptWrites(`${targetRepo}#${driver.decision.itemNumber}`, edit.id);
+    }
+    const updated = objectValue(
+      await githubTokenJson({
+        env: this.env,
+        token: writeToken,
+        method: "PATCH",
+        path: `/repos/${targetRepo}/issues/comments/${edit.id}`,
+        body: { body: edit.body },
+        errorLabel: "automatic review receipt",
+      }),
+    );
+    if (updated.id !== edit.id || updated.body !== edit.body)
+      throw new Error("unverified automatic review receipt");
+    return null;
+  }
+
   private supersededCompletionRevisionSync({
     itemKey,
     leaseId,
@@ -13413,8 +14221,9 @@ export class ExactReviewQueue {
       `INSERT OR IGNORE INTO ${EXACT_REVIEW_QUEUE_SUPERSESSION_TABLE}
           (audit_id, item_key, prior_revision, next_revision, superseded_lease_id,
            superseded_run_id, superseded_run_attempt, superseded_claim_generation,
-           superseded_protocol_version, source_action, reason_code, superseded_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           superseded_protocol_version, source_action, reason_code, superseded_at,
+           receipt_comment_id, receipt_due_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       audit.auditId,
       audit.itemKey,
       audit.priorRevision,
@@ -13427,6 +14236,8 @@ export class ExactReviewQueue {
       audit.sourceAction,
       audit.reasonCode,
       audit.supersededAt,
+      audit.reviewAcknowledgementCommentId ?? null,
+      audit.reviewAcknowledgementCommentId && audit.supersededRunId ? audit.supersededAt : null,
     );
   }
 
@@ -14084,6 +14895,59 @@ export class ExactReviewQueue {
     };
   }
 
+  // A dead letter whose target is parked behind a hold that automatic recovery
+  // cannot pass stays open forever: reconciliation skips the target as active
+  // work, and fresh recovery would only reach the same hold. Resolve those rows.
+  // Command-bearing rows keep their obligation: command reviews are never held.
+  private resolveHeldDeadLettersSync(state: ExactReviewQueueState, now: number) {
+    // Bounded by EXACT_REVIEW_QUEUE_DEAD_LETTER_LIMIT; item_json is parsed only
+    // for rows whose target is held.
+    const rows = Array.from(
+      this.storage.sql.exec(
+        `SELECT dead_letter_id, item_key FROM ${EXACT_REVIEW_QUEUE_DEAD_LETTER_TABLE}
+          WHERE status = 'open'`,
+      ),
+    ) as Array<{ dead_letter_id: string; item_key: string }>;
+    const keys = Object.keys(state.items);
+    for (const { dead_letter_id: id, item_key: itemKey } of rows) {
+      const candidate = state.items[itemKey.split("@")[0]];
+      if (candidate?.state !== "parked" || !exactReviewDeadLetterHeld(candidate)) continue;
+      const row = Array.from(
+        this.storage.sql.exec(
+          `SELECT item_json FROM ${EXACT_REVIEW_QUEUE_DEAD_LETTER_TABLE} WHERE dead_letter_id = ?`,
+          id,
+        ),
+      )[0] as { item_json: string } | undefined;
+      const item = row ? exactReviewDeadLetterItem(row.item_json) : null;
+      const recovery = item ? exactReviewFreshRecoveryFromPublicationItem(item) : null;
+      const held = recovery ? state.items[recovery.key] : undefined;
+      const head = item?.decision.sourceHeadSha;
+      if (
+        !recovery ||
+        held?.state !== "parked" ||
+        !exactReviewDeadLetterHeld(held) ||
+        exactReviewDecisionHasCommandContext(recovery.decision) ||
+        // Pinned holds release on a new head, which can review differently.
+        (EXACT_REVIEW_DEAD_LETTER_HOLDS.get(held.parkedReason!) &&
+          (!head || held.decision.sourceHeadSha !== head)) ||
+        // A queued publication for the target still owns its own outcome.
+        keys.some((key) => key.startsWith(`${recovery.key}@`))
+      ) {
+        continue;
+      }
+      this.storage.sql.exec(
+        `UPDATE ${EXACT_REVIEW_QUEUE_DEAD_LETTER_TABLE}
+            SET status = 'resolved', resolution_note = ?, resolved_at = ?
+          WHERE dead_letter_id = ? AND status = 'open'`,
+        `automatic: target is held as ${held.parkedReason}${
+          EXACT_REVIEW_DEAD_LETTER_HOLDS.get(held.parkedReason!) ? ` at head ${head}` : ""
+        }; recovery would reach the same hold`,
+        now,
+        id,
+      );
+    }
+  }
+
   private pruneDeliveryReceiptsSync(now: number) {
     const cutoff = now - EXACT_REVIEW_QUEUE_DELIVERY_TTL_MS;
     for (let batch = 0; batch < EXACT_REVIEW_QUEUE_DELIVERY_PRUNE_MAX_BATCHES; batch += 1) {
@@ -14528,9 +15392,11 @@ export class ExactReviewQueue {
       const token = () => (tokenPromise ??= exactReviewCommandTargetToken(this.env, record.intake));
       try {
         let current = record;
+        let verified: { decision: DirectReReviewDecision; trimmedBodyDigest: string } | null = null;
         if (current.stage === "verify_pending") {
-          const decision = await this.verifyCommandIntake(current, token());
-          if (!decision) continue;
+          verified = await this.verifyCommandIntake(current, token());
+          if (!verified) continue;
+          const { decision } = verified;
           if (!this.commandIntakeStore.markVerified(current, Date.now())) {
             this.commandIntakeStore.finish(
               current.intake.commandVersionId,
@@ -14549,6 +15415,10 @@ export class ExactReviewQueue {
           current = { ...current, stage: "enqueue_pending", verifiedDecision: decision };
         }
         if (current.stage === "enqueue_pending") {
+          // A persisted verification is not authority for a later enqueue attempt.
+          // Re-read the command, item author and permission after any deferral.
+          verified ??= await this.verifyCommandIntake(current, token());
+          if (!verified) continue;
           if (!this.commandIntakeStore.isCurrent(current)) {
             this.commandIntakeStore.finish(
               current.intake.commandVersionId,
@@ -14558,8 +15428,10 @@ export class ExactReviewQueue {
             );
             continue;
           }
-          const decision = current.verifiedDecision;
-          if (!decision) throw new Error("verified command decision is missing");
+          const { decision, trimmedBodyDigest } = verified;
+          if (this.commandIntakeStore.resumeWhitespaceEdit(trimmedBodyDigest, decision, Date.now()))
+            continue;
+          current = { ...current, verifiedDecision: decision };
           const response = await this.fetch(
             new Request("https://clawsweeper-exact-review-queue/enqueue", {
               method: "POST",
@@ -14597,6 +15469,7 @@ export class ExactReviewQueue {
             "effects_pending",
             Date.now(),
             decision,
+            trimmedBodyDigest,
           );
           current = { ...current, stage: "effects_pending" };
         }
@@ -14662,7 +15535,7 @@ export class ExactReviewQueue {
   private async verifyCommandIntake(
     record: ExactReviewCommandIntakeRecord,
     token: Promise<string>,
-  ): Promise<DirectReReviewDecision | null> {
+  ) {
     const intake = record.intake;
     let sourceComment: Record<string, unknown>;
     try {
@@ -14704,9 +15577,8 @@ export class ExactReviewQueue {
     }
     const liveCommentUpdatedAt = Date.parse(String(sourceComment.updated_at || ""));
     const admittedCommentUpdatedAt = Date.parse(intake.sourceCommentUpdatedAt);
-    const liveCommentDigest = await sha256Hex(
-      new TextEncoder().encode(String(sourceComment.body || "")),
-    );
+    const liveBody = String(sourceComment.body || "");
+    const liveCommentDigest = await sha256Hex(new TextEncoder().encode(liveBody));
     if (!Number.isFinite(liveCommentUpdatedAt) || liveCommentUpdatedAt < admittedCommentUpdatedAt) {
       throw new Error("live source comment version is not yet authoritative");
     }
@@ -14747,6 +15619,65 @@ export class ExactReviewQueue {
       );
       return null;
     }
+    const requester = objectValue(sourceComment.user).login;
+    if (typeof requester !== "string" || !requester || requester !== requester.trim()) {
+      this.commandIntakeStore.finish(
+        intake.commandVersionId,
+        "rejected",
+        Date.now(),
+        "requester_not_authorized",
+      );
+      return null;
+    }
+    const selfReview = isAuthorReadOnlyCommandAllowed({
+      command: { intent: "re_review", author: requester },
+      target: { author: objectValue(item.user).login },
+    });
+    let commandAllowed = false;
+    try {
+      const value = await githubTokenJson({
+        env: this.env,
+        token: await token,
+        path: `/repos/${decision.targetRepo}/collaborators/${encodeURIComponent(requester)}/permission`,
+        method: "GET",
+        body: undefined,
+        errorLabel: "review requester repository permission",
+      });
+      const now = Date.now();
+      commandAllowed = reviewCommandAccess({
+        repository: decision.targetRepo,
+        actor: requester,
+        now,
+        maxAgeMs: 0,
+        repositoryPermission: {
+          repository: decision.targetRepo,
+          actor: requester,
+          value,
+          observedAt: new Date(now).toISOString(),
+        },
+      }).allowed;
+    } catch (error) {
+      // The live author match is independent of permission availability.
+      // Preserve self-review without granting privileged prompt context.
+      if (!selfReview) throw error;
+    }
+    if (!commandAllowed && !selfReview) {
+      this.commandIntakeStore.finish(
+        intake.commandVersionId,
+        "rejected",
+        Date.now(),
+        "requester_not_authorized",
+      );
+      return null;
+    }
+    // Discard producer or persisted context whenever authority is re-evaluated.
+    // Matching authors retain self-review without acquiring maintainer powers.
+    decision.additionalPrompt = directReReviewAdditionalPrompt({
+      body: sourceComment.body,
+      maintainerAuthorized: commandAllowed,
+      author: requester,
+      commentUrl: sourceComment.html_url,
+    });
     const revisionMaterial = exactReviewSourceRevisionMaterial(item);
     if (!revisionMaterial) throw new Error("live review source metadata is incomplete");
     decision = {
@@ -14797,7 +15728,14 @@ export class ExactReviewQueue {
         ...(Number.isFinite(Date.parse(sourceUpdatedAt)) ? { sourceUpdatedAt } : {}),
       };
     }
-    return decision;
+    const trimmed = liveBody.trimEnd();
+    return {
+      decision,
+      trimmedBodyDigest:
+        trimmed === liveBody
+          ? liveCommentDigest
+          : await sha256Hex(new TextEncoder().encode(trimmed)),
+    };
   }
 
   private async processSourceAuthorityReservations(
@@ -15386,6 +16324,12 @@ export class ExactReviewQueue {
         );
     const sourceAuthorityNext = await this.nextSourceAuthorityVerificationAt();
     const commandIntakeNext = this.commandIntakeStore.nextAttemptAt();
+    const receiptDue = Array.from(
+      this.storage.sql.exec(
+        `SELECT MIN(receipt_due_at) AS due FROM ${EXACT_REVIEW_QUEUE_SUPERSESSION_TABLE}
+       WHERE receipt_due_at IS NOT NULL`,
+      ),
+    )[0] as { due: number | null };
     const credentialCircuitNext = exactReviewGithubCircuitNextWakeAt(state, now);
     const candidates: Array<readonly [AlarmWakeReason, number | null]> = [
       ["queue", queueNext],
@@ -15397,6 +16341,7 @@ export class ExactReviewQueue {
       ["payload_maintenance", this.githubWebhookReadModelStore.nextMaintenanceAtSync()],
       ["backfill_shadow_cleanup", this.backfillShadowCleanup()?.completedAt === null ? now : null],
       ["hydration_cache_cleanup", this.hydrationCacheCleanupPending() ? now : null],
+      ["superseded_receipt", receiptDue.due],
     ];
     const selected = candidates.reduce(
       (a, b) => (b[1] !== null && b[1] < (a?.[1] ?? Infinity) ? b : a),
@@ -15554,9 +16499,13 @@ function exactReviewTerminalFinalizationLeaseActive(
   );
 }
 
+const EXACT_REVIEW_SOURCE_DRIFT_EXHAUSTED_STATUS_DETAIL =
+  "The item kept changing while it was reviewed, so automatic re-reviews stopped after the source-drift limit; no action was taken. Request a new review once the changes settle.";
+
 function exactReviewTerminalFinalization(
   disposition: Exclude<LifecycleTerminalDisposition, "requeue">,
   projection?: ExactReviewLifecycleProjectionIdentity,
+  { sourceDriftExhausted = false }: { sourceDriftExhausted?: boolean } = {},
 ): ExactReviewTerminalFinalization {
   const withProjection = (finalization: Omit<ExactReviewTerminalFinalization, "projection">) => ({
     ...finalization,
@@ -15587,7 +16536,9 @@ function exactReviewTerminalFinalization(
       return withProjection({
         disposition,
         statusState: "Complete",
-        statusDetail: "A newer review tuple already exists; this stale result was superseded.",
+        statusDetail: sourceDriftExhausted
+          ? EXACT_REVIEW_SOURCE_DRIFT_EXHAUSTED_STATUS_DETAIL
+          : "A newer review tuple already exists; this stale result was superseded.",
       });
     case "target_closed":
       return withProjection({
@@ -15606,7 +16557,9 @@ function exactReviewTerminalFinalization(
       return withProjection({
         disposition,
         statusState: "Complete",
-        statusDetail: "The exact review reached a deterministic policy veto; no action was taken.",
+        statusDetail: sourceDriftExhausted
+          ? EXACT_REVIEW_SOURCE_DRIFT_EXHAUSTED_STATUS_DETAIL
+          : "The exact review reached a deterministic policy veto; no action was taken.",
       });
     case "guarded_open":
       return withProjection({
@@ -15946,6 +16899,10 @@ function exactReviewDeadLetterInventoryFingerprint(ids: string[]): string {
 
 type ExactReviewDeadLetterItem = Pick<ExactReviewQueueItem, "key" | "decision">;
 
+function exactReviewDeadLetterHeld(item: ExactReviewQueueItem) {
+  return EXACT_REVIEW_DEAD_LETTER_HOLDS.has(item.parkedReason ?? "");
+}
+
 function exactReviewDeadLetterItem(value: string): ExactReviewDeadLetterItem | null {
   try {
     const record = objectValue(JSON.parse(value));
@@ -15963,16 +16920,12 @@ function exactReviewFreshRecoveryFromPublicationItem(
 ): { decision: ExactReviewDecision; key: string } | null {
   if (!exactReviewQueueIsPublication(item) || !item.decision.publication) return null;
   if (decisionPublicationPolicy(item.decision)) return null;
-  const decision = exactReviewDecisionFrom({
-    ...item.decision.publication.producerDecision,
-    sourceAction:
-      item.decision.publication.producerDecision.sourceAction ===
-        FAILED_REVIEW_SHARD_RECOVERY_SOURCE_ACTION ||
-      item.decision.publication.producerDecision.sourceAction === "command_proof_result"
-        ? item.decision.publication.producerDecision.sourceAction
-        : EXACT_REVIEW_ARTIFACT_RETENTION_RECOVERY_SOURCE_ACTION,
-    supersedesInProgress: true,
-  });
+  const decision = exactReviewDecisionFrom(
+    requeuedProducerDecision(
+      item.decision.publication,
+      EXACT_REVIEW_ARTIFACT_RETENTION_RECOVERY_SOURCE_ACTION,
+    ),
+  );
   return decision ? { decision, key: exactReviewItemKey(decision) } : null;
 }
 
@@ -17026,7 +17979,8 @@ function parkRecoverableExactReviewItem(
 function recoverParkedExactReviewItems(
   state: ExactReviewQueueState,
   now: number,
-  env: unknown = {},
+  env: unknown,
+  readmit: (item: ExactReviewQueueItem) => void,
 ) {
   let recovered = 0;
   for (const item of Object.values(state.items)) {
@@ -17050,6 +18004,59 @@ function recoverParkedExactReviewItems(
     item.updatedAt = now;
     clearExactReviewDispatchFailure(item);
     clearExactReviewReviewRecovery(item);
+    recovered += 1;
+  }
+  // A scanner hold refused under an older retry policy waits for a new offer,
+  // which a quiet item never receives. Release it here only into free dispatch
+  // slots (active plus ready reviews below queue capacity), so a large backlog
+  // drains at dispatch pace without crowding out organic work. Backed-off
+  // pending items hold no slot and do not count. Conditions match admission:
+  // no command context and no explicit or manual request, whose authority must
+  // not be replayed. Dispatch admission still reads the live target, so a
+  // closed item ends without a review run.
+  const activeRetryPolicyEpoch = exactReviewRetryPolicyEpoch(env);
+  let occupiedSlots =
+    exactReviewQueueActiveReviewCount(state) +
+    Object.values(state.items).filter(
+      (item) =>
+        item.state === "pending" &&
+        !exactReviewQueueIsPublication(item) &&
+        item.nextAttemptAt <= now,
+    ).length;
+  const capacity = exactReviewQueueCapacity(env);
+  for (const item of Object.values(state.items).sort(
+    (left, right) => left.updatedAt - right.updatedAt || left.key.localeCompare(right.key),
+  )) {
+    if (occupiedSlots >= capacity) break;
+    if (
+      item.state !== "parked" ||
+      item.parkedReason !== "scanner_refused" ||
+      (item.reviewRetryPolicyEpoch || DEFAULT_EXACT_REVIEW_RETRY_POLICY_EPOCH) ===
+        activeRetryPolicyEpoch ||
+      exactReviewDecisionHasCommandContext(item.decision) ||
+      item.decision.sourceAction === "re_review" ||
+      item.decision.sourceAction === MANUAL_REVIEW_SOURCE_ACTION
+    ) {
+      continue;
+    }
+    // The refused revision already has a terminal lifecycle record, so the
+    // released review is a new admission: a new revision and its lifecycle.
+    readmit(item);
+    item.state = "pending";
+    item.parkedReason = undefined;
+    item.scannerRefusal = undefined;
+    item.reviewFailure = undefined;
+    item.firstFailureAt = undefined;
+    item.parkedRecoveryAttempts = 0;
+    item.nextAttemptAt = now;
+    item.backoffReason = undefined;
+    item.attempts = 0;
+    item.reviewFailureAttempts = 0;
+    item.reviewRetryPolicyEpoch = activeRetryPolicyEpoch;
+    item.updatedAt = now;
+    clearExactReviewDispatchFailure(item);
+    clearExactReviewReviewRecovery(item);
+    occupiedSlots += 1;
     recovered += 1;
   }
   return recovered;
@@ -17105,6 +18112,24 @@ function expireExactReviewPublicationItems(
   return changed;
 }
 
+function requeuedProducerDecision(
+  publication: ExactReviewPublication,
+  sourceAction:
+    | typeof EXACT_REVIEW_SOURCE_DRIFT_REQUEUE_SOURCE_ACTION
+    | typeof EXACT_REVIEW_ARTIFACT_RETENTION_RECOVERY_SOURCE_ACTION,
+): ExactReviewDecision {
+  const { bayJourneyDeliveryId: _retired, ...producer } = publication.producerDecision;
+  return {
+    ...producer,
+    sourceAction:
+      producer.sourceAction === FAILED_REVIEW_SHARD_RECOVERY_SOURCE_ACTION ||
+      producer.sourceAction === "command_proof_result"
+        ? producer.sourceAction
+        : sourceAction,
+    supersedesInProgress: true,
+  };
+}
+
 function refreshExactReviewPublicationItem(
   state: ExactReviewQueueState,
   item: ExactReviewQueueItem,
@@ -17117,15 +18142,10 @@ function refreshExactReviewPublicationItem(
   const publication = item.decision.publication;
   if (!publication) throw new Error(`publication metadata missing for ${item.key}`);
   delete state.items[item.key];
-  const decision: ExactReviewDecision = {
-    ...publication.producerDecision,
-    sourceAction:
-      publication.producerDecision.sourceAction === FAILED_REVIEW_SHARD_RECOVERY_SOURCE_ACTION ||
-      publication.producerDecision.sourceAction === "command_proof_result"
-        ? publication.producerDecision.sourceAction
-        : EXACT_REVIEW_ARTIFACT_RETENTION_RECOVERY_SOURCE_ACTION,
-    supersedesInProgress: true,
-  };
+  const decision = requeuedProducerDecision(
+    publication,
+    EXACT_REVIEW_ARTIFACT_RETENTION_RECOVERY_SOURCE_ACTION,
+  );
   const recoveryKey = exactReviewItemKey(decision);
   const current = state.items[recoveryKey];
   if (current) {
@@ -17232,6 +18252,19 @@ function exactReviewQueueDebouncedAttempt(
             : "dispatch_debounce") as ExactReviewBackoffReason)
         : undefined,
   };
+}
+
+function isReportlessCommand(item: Pick<ExactReviewQueueItem, "key" | "decision">): boolean {
+  const publication = item.decision.publication;
+  return (
+    publication?.protocolVersion === 2 &&
+    item.key !== publication.itemKey &&
+    publication.liveProceeded === false &&
+    publication.liveTerminalNoop &&
+    !publication.directLifecycle &&
+    !decisionPublicationPolicy(publication.producerDecision) &&
+    exactReviewDecisionHasCommandContext(publication.producerDecision)
+  );
 }
 
 function exactReviewQueuePendingReviewCount(state: ExactReviewQueueState) {
@@ -18645,7 +19678,12 @@ async function addCommandReaction(options: {
   });
 }
 
-async function exactReviewTargetReadToken(env, targetRepo: string, knownInstallationId?: number) {
+async function exactReviewTargetToken(
+  env,
+  targetRepo: string,
+  access: "read" | "write",
+  knownInstallationId?: number,
+) {
   const credentials = githubAppCredentials(env);
   if (!credentials) throw new Error("github app is not configured");
   const appJwt = await signGithubAppJwt(credentials.issuer, credentials.privateKey);
@@ -18657,7 +19695,7 @@ async function exactReviewTargetReadToken(env, targetRepo: string, knownInstalla
     installationId,
     label: targetRepo,
     repositories: [repoName(targetRepo)],
-    permissions: { issues: "read", pull_requests: "read" },
+    permissions: { issues: access, pull_requests: access },
   });
 }
 
@@ -18666,7 +19704,7 @@ async function exactReviewTargetDefaultBranch(
   targetRepo: string,
   knownInstallationId?: number,
 ) {
-  const token = await exactReviewTargetReadToken(env, targetRepo, knownInstallationId);
+  const token = await exactReviewTargetToken(env, targetRepo, "read", knownInstallationId);
   const repository = await githubTokenJson({
     env,
     token,
@@ -18884,7 +19922,12 @@ async function exactReviewTargetItemState(
               errorLabel: "author repository permission",
             }),
         ))
-          ? { maintainerRequestRequired: true as const }
+          ? {
+              maintainerRequestRequired: true as const,
+              ...(!item.pull_request && legacyIssueMayRepeat(item, decision.itemKind)
+                ? { legacyIssueMayRepeat: true as const }
+                : {}),
+            }
           : {};
       if (!readPullHead) return { state: "open", ...maintainer };
       const headSha = String(objectValue(objectValue(item).head).sha || "")
@@ -18934,10 +19977,11 @@ async function exactReviewTargetItemState(
       }
       return { state: "open", headSha, ...maintainer };
     }
-    if (state === "closed") return { state: "terminal" };
+    if (state === "closed") return { state: "terminal", disposition: "target_closed" };
     throw new Error("live review item state response missing state");
   } catch (error) {
-    if (error instanceof GitHubRequestError && error.status === 410) return { state: "terminal" };
+    if (error instanceof GitHubRequestError && error.status === 410)
+      return { state: "terminal", disposition: "target_missing" };
     if (error instanceof GitHubRequestError && error.status === 404) {
       // GitHub masks inaccessible private repositories as 404. Treat the item
       // as missing only when this token can still read its repository.
@@ -18949,7 +19993,7 @@ async function exactReviewTargetItemState(
         body: undefined,
         errorLabel: "live review target repository",
       });
-      return { state: "terminal" };
+      return { state: "terminal", disposition: "target_missing" };
     }
     throw error;
   }

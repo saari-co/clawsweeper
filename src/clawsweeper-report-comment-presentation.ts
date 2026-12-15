@@ -8,7 +8,6 @@ import type {
   PullRequestReviewReadiness,
   ReviewCommentRenderOptions,
   ReviewFinding,
-  SecurityReview,
   TestingProofPath,
   TestingReview,
 } from "./clawsweeper-types.js";
@@ -18,6 +17,7 @@ import {
   regressionProvenancePublicLine,
 } from "./clawsweeper-regression-provenance.js";
 import { renderDecisionPacketPublicBlock } from "./decision-packets.js";
+import { reportAllowsAutomation } from "./manual-publication-policy.js";
 import { reportReviewDecision } from "./report-review-decision.js";
 import { neutralizeReviewControlMarkers, renderReviewHistorySection } from "./review-history.js";
 import {
@@ -27,7 +27,6 @@ import {
   labelTransitionJustificationsMarkdown,
 } from "./clawsweeper-label-presentation.js";
 import {
-  repairLoopPassModeFromReport,
   reviewAutomationMarkersFromReport,
   reviewVersionMarkerFromReport,
 } from "./clawsweeper-review-comment-automation.js";
@@ -38,6 +37,7 @@ import {
   appendReviewQuestionDetails,
   publicBeforeMergeBlock,
   publicChecklistText,
+  publicInlineCode,
   publicMergeRiskLine,
   publicRootCauseClusterBlock,
   publicSummaryBody,
@@ -64,6 +64,7 @@ import {
   confidenceText,
   isReportNoneList,
   likelyOwnerLines,
+  publicConditionalProofRequest,
   publicFailedReviewReadinessBlock,
   publicMergeReadinessBlock,
   publicRankScaleLine,
@@ -74,7 +75,6 @@ import {
   reviewFindingDetailedLine,
   reviewFindingSummaryLine,
   securityConcernDetailedLine,
-  securityConcernSummaryLine,
   sentence,
   stripListMarker,
 } from "./clawsweeper-review-presentation.js";
@@ -119,10 +119,6 @@ const TESTING_PROOF_PATH_TEXT: Record<TestingProofPath, string> = {
 
 function publicInlineText(value: string): string {
   return sentence(publicChecklistText(value));
-}
-
-function publicInlineCode(value: string): string {
-  return `\`${publicChecklistText(value).replaceAll("`", "'")}\``;
 }
 
 // Old reports carry no product review; an all-empty review has nothing to show.
@@ -174,28 +170,43 @@ function publicProvenanceLine(entry: ProvenanceEntry): string {
 // notes sit under their own subheadings so they never read as P-severity findings.
 function publicFindingsBlock(
   reviewFindings: readonly ReviewFinding[],
-  securityReview: SecurityReview,
   provenance: readonly ProvenanceEntry[],
   testingReview: TestingReview,
+  proofBlocksMerge: boolean,
+  maintainerDecisionPending: boolean,
 ): string {
-  const findingLines = [
-    ...reviewFindings.slice(0, 3).map(reviewFindingSummaryLine),
-    ...securityReview.concerns.slice(0, 3).map(securityConcernSummaryLine),
-  ];
-  const blocks = [findingLines.length ? findingLines.join("\n") : "None."];
+  const blocks: string[] = [];
+  const advice = reviewFindings.filter((finding) => finding.priority === 3).slice(0, 3);
+  if (advice.length) blocks.push(advice.map(reviewFindingSummaryLine).join("\n"));
   const provenanceLines = provenance
     .filter((entry) => entry.verdict === "overrides_without_reason" || entry.verdict === "unknown")
     .map(publicProvenanceLine);
   if (provenanceLines.length) blocks.push("### Provenance", provenanceLines.join("\n"));
   const testLines = [
-    ...testingReview.lowValueTests.map(
-      (test) =>
-        `- Low-value test ${publicInlineCode(test.file)}: ${
-          publicInlineText(test.reason) || "reason not recorded."
-        }`,
-    ),
-    ...(testingReview.missingE2e.trim()
-      ? [`- Missing end-to-end proof: ${publicInlineText(testingReview.missingE2e)}`]
+    ...testingReview.lowValueTests.map((test) => {
+      const { file, reason } = test;
+      if ("behaviors" in test) {
+        return [
+          `- Suggested test cut ${publicInlineCode(`${file}:${test.lineStart}-${test.lineEnd}`)}: ${publicInlineText(reason)}`,
+          ...test.behaviors.map(
+            ({ behavior, fault, survivor }) =>
+              `  - ${publicInlineText(behavior)} Fault: ${publicInlineText(fault)} ${publicInlineCode(`${survivor.file}:${survivor.line}`)}: ${publicInlineText(survivor.failure)} Input: ${survivor.inputs.map((input) => publicInlineCode(`${input.file}:${input.lineStart}-${input.lineEnd}`)).join(", ")}`,
+          ),
+        ].join("\n");
+      }
+      const { survivor } = test;
+      const line = `- Low-value test ${publicInlineCode(file)}: ${publicInlineText(reason) || "reason not recorded."}`;
+      if (!survivor) return line;
+      const evidence =
+        "check" in survivor
+          ? `Surviving check: ${publicInlineText(survivor.check)}\n  Same regression: ${publicInlineText(survivor.regression)}`
+          : `Why this can go untested: ${publicInlineText(survivor.notWorthTesting)}`;
+      return `${line}\n  ${evidence}`;
+    }),
+    ...(proofBlocksMerge && testingReview.missingE2e.trim()
+      ? [
+          `- Missing end-to-end proof: ${publicConditionalProofRequest(publicInlineText(testingReview.missingE2e), maintainerDecisionPending)}`,
+        ]
       : []),
   ];
   if (testLines.length) blocks.push("### Tests", testLines.join("\n"));
@@ -215,7 +226,10 @@ function renderKeepOpenCommentFromReport(
   // when proof blocks merge. An evidence entry that only repeats it adds nothing.
   // Entries that carry a location, commit, command, or link stay, because that is
   // the support for the proof.
-  const proofSummary = isPullRequest ? proofPolicy.assessment.summary : "";
+  const scoreProof = reviewDecision.realBehaviorProof.summary.trim()
+    ? reviewDecision.realBehaviorProof
+    : proofPolicy.assessment;
+  const proofSummary = isPullRequest ? scoreProof.summary : "";
   const evidence = reviewDecision.evidence
     .filter(
       (entry) =>
@@ -251,7 +265,8 @@ function renderKeepOpenCommentFromReport(
   const changeSummary = reviewDecision.changeSummary;
   const systemContext = neutralizeOwnedSectionSpoofing(reviewDecision.systemContext);
   const architectureDiagram = sanitizeArchitectureDiagram(reviewDecision.architectureDiagram);
-  const bestSolution = reviewDecision.bestSolution;
+  const rejected = isPullRequest && reviewDecision.productReview.worthIt === "no";
+  const bestSolution = rejected ? "" : reviewDecision.bestSolution;
   const reproductionAssessment = reviewDecision.reproductionAssessment;
   const solutionAssessment = reviewDecision.solutionAssessment;
   const risks = reviewDecision.risks;
@@ -265,7 +280,6 @@ function renderKeepOpenCommentFromReport(
   const validation = reviewDecision.workValidation
     .slice(0, 5)
     .map((step) => `- ${stripListMarker(step)}`);
-  const isRepairLoopPass = isPullRequest && Boolean(repairLoopPassModeFromReport(markdown));
   const hasRealBehaviorProofBlocker =
     isPullRequest && !reviewFailed && proofPolicy.proofBlocksMerge;
   const summaryLine = neutralizeOwnedSectionSpoofing(sentence(summary)) || "_No summary provided._";
@@ -295,7 +309,6 @@ function renderKeepOpenCommentFromReport(
   const reviewDetails: string[] = [];
   const labelDetails: string[] = [];
   const evidenceDetails: string[] = [];
-  const { triagePriority } = reviewDecision;
   const verdictLine = reviewFailed
     ? "ClawSweeper review: did not complete due to Codex infrastructure failure."
     : reviewReadiness?.state === "blocked"
@@ -306,7 +319,7 @@ function renderKeepOpenCommentFromReport(
         ? "Codex review: needs changes before merge."
         : reviewReadiness?.state === "awaiting-maintainer"
           ? "Codex review: ready, awaiting a maintainer decision."
-          : isRepairLoopPass
+          : reviewReadiness?.state === "ready" && reviewDecision.decision === "keep_open"
             ? "Codex review: passed."
             : isPullRequest
               ? "Codex review: needs maintainer review before merge."
@@ -358,12 +371,12 @@ function renderKeepOpenCommentFromReport(
       labelJustificationsMarkdown(labelJustifications),
     );
   }
-  if (isPullRequest && reviewFindings.length) {
+  if (isPullRequest && (!reviewFailed || reviewFindings.length)) {
     reviewDetails.push(
       ...(reviewDetails.length ? [""] : []),
       "Full review comments:",
       "",
-      ...reviewFindings.map(reviewFindingDetailedLine),
+      ...(reviewFindings.length ? reviewFindings.map(reviewFindingDetailedLine) : ["None."]),
       "",
       `Overall correctness: ${reviewDecision.overallCorrectness}`,
       `Overall confidence: ${confidenceText(reviewDecision.overallConfidenceScore)}`,
@@ -432,19 +445,6 @@ function renderKeepOpenCommentFromReport(
       !reviewFailed && (prRating.patchTier === "F" || prRating.patchTier === "D");
     const beforeMergeItems = reviewReadiness.items;
     appendHeadingSection(lines, "What this changes", changeSummaryLine);
-    if (!reviewFailed) {
-      // The proof summary renders here, or only in Before merge when proof blocks merge.
-      appendHeadingSection(
-        lines,
-        "Review scores",
-        publicReviewScoresBlock(prRating, proofPolicy, reviewFindings, securityReview),
-      );
-    }
-    const productBlock = publicProductBlock(reviewDecision.productReview);
-    if (productBlock) appendHeadingSection(lines, "Product", productBlock);
-    if (regressionPublicLine) {
-      appendHeadingSection(lines, "Regression provenance", regressionPublicLine);
-    }
     appendHeadingSection(
       lines,
       "Merge readiness",
@@ -452,7 +452,6 @@ function renderKeepOpenCommentFromReport(
         ? publicFailedReviewReadinessBlock(markdown)
         : publicMergeReadinessBlock(
             reviewReadiness.state,
-            triagePriority,
             summaryLine,
             beforeMergeItems.length,
             Boolean(decisionPacketBlock),
@@ -466,17 +465,31 @@ function renderKeepOpenCommentFromReport(
     const provenance = reviewDecision.provenance;
     const testingReview = reviewDecision.testingReview;
     if (!reviewFailed) {
+      const findings = publicFindingsBlock(
+        reviewFindings,
+        provenance,
+        testingReview,
+        proofPolicy.proofBlocksMerge,
+        reviewReadiness.maintainerDecisionPending,
+      );
+      if (findings) appendHeadingSection(lines, "Findings", findings);
+      // The proof summary renders here, or only in Before merge when proof blocks merge.
       appendHeadingSection(
         lines,
-        "Findings",
-        publicFindingsBlock(reviewFindings, securityReview, provenance, testingReview),
+        "Review scores",
+        publicReviewScoresBlock(reviewDecision, scoreProof, proofPolicy),
       );
+    }
+    if (regressionPublicLine) {
+      appendHeadingSection(lines, "Regression provenance", regressionPublicLine);
     }
 
     const agentDetails: string[] = [];
     const appendDetails = (heading: string, ...body: string[]) => {
       agentDetails.push(...(agentDetails.length ? [""] : []), `### ${heading}`, "", ...body);
     };
+    const productBlock = publicProductBlock(reviewDecision.productReview);
+    if (productBlock) appendDetails("Product", productBlock);
     if (systemContext && architectureDiagram) {
       appendDetails(
         "How this fits together",
@@ -512,11 +525,15 @@ function renderKeepOpenCommentFromReport(
     const rankUpMoves = prRating.nextSteps
       .map((step) => sentence(step))
       .filter((step) => step && !isReportNoneList(step) && !/^none[.!]?$/i.test(step));
-    if (!reviewFailed && !patchQualityBlocked && rankUpMoves.length) {
+    if (
+      !reviewFailed &&
+      !rejected &&
+      reviewDecision.decision === "keep_open" &&
+      !patchQualityBlocked &&
+      rankUpMoves.length
+    ) {
       appendDetails(
-        "Rank-up moves",
-        "Optional improvements that raise the rating; they are not merge blockers.",
-        "",
+        "Rating guidance",
         rankUpMoves.map((step) => `- ${publicChecklistText(step)}`).join("\n"),
       );
     }
@@ -568,6 +585,20 @@ export function renderReviewCommentFromReport(
   options: ReviewCommentRenderOptions = {},
 ): string {
   const reviewDecision = reportReviewDecision(markdown);
+  // Restricted reviews may post a comment but not act on it. The same finding
+  // can occur in summaries, evidence, history and close prose, not just Security.
+  if (
+    !reportAllowsAutomation(markdown) &&
+    (reviewDecision.securityReview.status === "needs_attention" ||
+      reviewDecision.securityReview.concerns.length > 0)
+  ) {
+    return [
+      "Codex review: a maintainer should review a possible security concern. Please discuss the details privately.",
+      reviewVersionMarkerFromReport(markdown),
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+  }
   if (reason === "oversized_pull_request") {
     return [
       renderCloseCommentFromReport(markdown, reason, targetProfile()),
@@ -614,7 +645,9 @@ export function renderReviewCommentFromReport(
     (!requiresMaintainerDecision ||
       reason === "unsponsored_feature_request" ||
       reason === "author_pr_budget_exceeded")
-      ? renderCloseCommentFromReport(markdown, reason, targetProfile())
+      ? renderCloseCommentFromReport(markdown, reason, targetProfile(), {
+          proposeDuplicateClose: true,
+        })
       : renderKeepOpenCommentFromReport(markdown, options, reviewReadiness);
   const markers = options.suppressAutomationMarkers
     ? ""

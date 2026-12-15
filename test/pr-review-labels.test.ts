@@ -136,13 +136,13 @@ Full review comments:
     }
     assert.equal(labels.includes("No label changes."), fixture.noOp, fixture.name);
     if (fixture.name === "different") {
-      assert.match(labels, /- add `P2`:/);
-      assert.match(labels, /- remove `P1`:/);
+      assert.doesNotMatch(labels, /- (add|remove) `P[0-3]`:/);
+      assert.match(labels, /- add `proof: sufficient`:/);
     } else {
       assert.doesNotMatch(labels, /- (add|remove) `/, fixture.name);
     }
     if (fixture.name === "failed with retained justification") {
-      assert.match(labels, /`P2`: A bounded presentation fix\./);
+      assert.doesNotMatch(labels, /`P2`:/);
     }
     assert.ok(comment.includes(reviewAutomationMarkersFromReport(fixture.markdown)), fixture.name);
   }
@@ -384,9 +384,24 @@ Full review comments:
   assert.doesNotMatch(comment, /\*\*Real behavior proof\*\*/);
   assert.match(comment, /<summary><strong>Agent review details<\/strong><\/summary>/);
   assert.match(comment, /### Rating scale\n\n6\/6 🦀 challenger crab · 5\/6 🦞 diamond lobster ·/);
-  assert.match(comment, /· 1\/6 🧂 unranked krab\. Overall follows the weaker of proof/);
   assert.match(markers, /clawsweeper-verdict:pass/);
   assert.doesNotMatch(markers, /clawsweeper-verdict:needs-human/);
+});
+
+test("a capped PR rating explains the lower overall score even without a reviewer summary", () => {
+  const report = reportFrontMatter(
+    { type: "pull_request", review_status: "complete" },
+    { prRating: { ...normalRating, overallTier: "C", summary: "" } },
+  );
+  const comment = renderReviewCommentFromReport(report, "none");
+  assert.match(
+    comment,
+    /### Rating scale\n\n.*1\/6 🧂 unranked krab\..*lower of the proof and patch scores\..*capped at 3\/6.*fix is partial.*product decision is still open/,
+  );
+  assert.match(
+    comment,
+    /\| \*\*Overall readiness\*\* \| [^|]*\(3\/6\)[^|]* \| [^|]*capped at 3\/6/,
+  );
 });
 
 test("proof-blocked PR comments show the model rating while preserving patch quality", () => {
@@ -797,7 +812,7 @@ ${prRatingReportSection({
     /This is a ClawSweeper\/Codex infrastructure failure, not a PR readiness or patch-quality verdict\./,
   );
   assert.doesNotMatch(comment, /Codex review: needs real behavior proof before merge\./);
-  assert.doesNotMatch(comment, /Overall follows the weaker of proof and patch quality/);
+  assert.doesNotMatch(comment, /\| \*\*Overall readiness\*\* \|/);
   assert.doesNotMatch(comment, /### Rating scale/);
   assert.match(
     labelDetails,
@@ -888,23 +903,13 @@ Full review comments:
   assert.ok(comment.indexOf("### Rating scale") < comment.indexOf("### Workflow"));
   const labelDetails = detailsBody(comment, "Label changes");
   assert.match(labelDetails, /Label changes:/);
-  assert.match(
-    labelDetails,
-    /- add `P1`: The PR changes an active channel workflow affecting real users\./,
-  );
+  assert.doesNotMatch(labelDetails, /`P1`|`impact:message-loss`/);
+  assert.doesNotMatch(comment, /\*\*Priority:\*\*/);
   assert.match(
     labelDetails,
     /- add `merge-risk: 🚨 compatibility`: Merging changes the default upgrade behavior for existing configs\./,
   );
   assert.match(labelDetails, /Label justifications:/);
-  assert.match(
-    labelDetails,
-    /- `P1`: The PR changes an active channel workflow affecting real users\./,
-  );
-  assert.match(
-    labelDetails,
-    /- `impact:message-loss`: The diff touches message retry and delivery ordering\./,
-  );
 });
 
 test("public PR review details justify model rating label changes", () => {
@@ -1058,11 +1063,7 @@ Full review comments:
   });
 
   assert.match(comment, /Label changes:/);
-  assert.match(comment, /- remove `P1`: Current review triage priority is none\./);
-  assert.match(
-    comment,
-    /- remove `impact:message-loss`: Current review selected no impact labels\./,
-  );
+  assert.doesNotMatch(comment, /- (add|remove) `(?:P1|impact:message-loss)`:/);
   assert.match(
     comment,
     /- remove `merge-risk: 🚨 compatibility`: Current PR review selected no merge-risk labels\./,

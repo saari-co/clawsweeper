@@ -37,6 +37,7 @@ import {
 import { legacyCommandCommentId } from "../src/repair/command-ack-convergence.ts";
 import { commandAckMarker } from "../src/repair/markers.ts";
 import { directReReviewIntake } from "../src/repair/direct-re-review-admission.ts";
+import { reviewCommandAccess } from "../src/repair/comment-router/admission.ts";
 import { isExactReviewCloseGuardLabel } from "../src/repair/exact-review-guard-labels.ts";
 import { sha256Hex } from "./exact-review-direct-publication.ts";
 import { exactReviewSourceRevisionMaterial } from "./exact-review-source-revision.ts";
@@ -398,7 +399,6 @@ const APPLY_OBSERVABILITY_LEGACY_LIMIT = 5_000;
 const CLAWSWEEPER_REVIEW_REPO = "openclaw/clawsweeper";
 const CLAWSWEEPER_STATE_REPO = "openclaw/clawsweeper-state";
 const CLAWSWEEPER_STATE_REF = "state";
-const CLAWSWEEPER_ALLOWED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 const CLAWSWEEPER_ISSUE_ITEM_ACTIONS = new Set([
   "opened",
   "reopened",
@@ -1331,7 +1331,7 @@ export default {
       return authenticatedGithubEtagCacheRequest(request, env, "/github-etag-cache/confirm");
     const githubReadModelRoute =
       request.method === "POST"
-        ? /^\/internal\/state\/github-read-model\/(item|comments|activity|workflows|placeholders|repair)$/.exec(
+        ? /^\/internal\/state\/github-read-model\/(item|comments|activity|workflows|placeholders|repair|pending-comment-sync)$/.exec(
             url.pathname,
           )
         : null;
@@ -2132,6 +2132,7 @@ const PUBLIC_STATUS_COUNT_FIELDS = new Set([
   "locked_conversation",
   "oversized_pull_request",
   "maintainer_request_required",
+  "security_review_hold",
   "claim_timeout",
   "execution_timeout",
   "workflow_cancelled",
@@ -3773,6 +3774,51 @@ async function githubWebhook(request, env, ctx) {
     return hostedTargetProbeResponse(admission);
   }
 
+  // Metadata classification must not inherit maintainer opt-in or full-review admission.
+  // Only source-text lifecycle events are relevant; our own label writes cannot loop.
+  if (
+    event === "pull_request" &&
+    decision.type === "item" &&
+    ["opened", "reopened", "edited", "ready_for_review"].includes(decision.sourceAction)
+  ) {
+    const source = objectValue(payload.pull_request);
+    const labels = Array.isArray(source.labels) ? source.labels : [];
+    if (
+      source.state === "open" &&
+      source.locked !== true &&
+      !labels.some((label) => /^p[0-3]$/i.test(String(objectValue(label).name || "")))
+    ) {
+      // Keep token acquisition and dispatch off the review/webhook critical path.
+      const classificationDispatch = (async () => {
+        try {
+          const token = await githubAuthToken(env, {
+            repos: [CLAWSWEEPER_REVIEW_REPO],
+            permissions: { actions: "write" },
+          });
+          if (!token) throw new Error("PR classification dispatch credential unavailable");
+          await githubTokenJson({
+            env,
+            token,
+            method: "POST",
+            path:
+              "/repos/" +
+              CLAWSWEEPER_REVIEW_REPO +
+              "/actions/workflows/pr-classification.yml/dispatches",
+            body: {
+              ref: "main",
+              inputs: { target_repo: targetRepo, item_number: String(decision.itemNumber) },
+            },
+            errorLabel: "PR classification dispatch",
+          });
+        } catch {
+          // Classification is advisory; its failure must not change review admission.
+          console.warn("PR classification dispatch unavailable; review admission is unchanged");
+        }
+      })();
+      ctx?.waitUntil?.(classificationDispatch);
+    }
+  }
+
   const acknowledgement = lifecycleCommandAcknowledgementFromGithubWebhook({
     event,
     payload,
@@ -4046,6 +4092,31 @@ async function handleGithubCommentCommand(
       pull_requests: "write",
     },
   });
+  const requester = commentDecision.commentAuthor;
+  const permission = await githubTokenJson({
+    env,
+    token: targetToken,
+    path: `/repos/${commentDecision.targetRepo}/collaborators/${encodeURIComponent(requester)}/permission`,
+    method: "GET",
+    body: undefined,
+    errorLabel: "command requester repository permission",
+  });
+  const now = Date.now();
+  const access = reviewCommandAccess({
+    repository: commentDecision.targetRepo,
+    actor: requester,
+    now,
+    maxAgeMs: 0,
+    repositoryPermission: {
+      repository: commentDecision.targetRepo,
+      actor: requester,
+      value: permission,
+      observedAt: new Date(now).toISOString(),
+    },
+  });
+  if (!access.allowed)
+    return json({ ok: true, accepted: false, reason: "requester_not_authorized" }, 202);
+  commentDecision = { ...commentDecision, maintainerAuthorized: access.allowed };
   const statusCommentId = commentDecision.maintainerAuthorized
     ? await createFastAckCommentOnce({
         env,
@@ -4177,7 +4248,7 @@ function lifecycleCommandAcknowledgementFromGithubWebhook({
       body,
     )?.[1];
   const completed =
-    /^- State:\s*Complete\s*$/im.test(progress || "") ||
+    /^- State:\s*(?:Complete|Superseded)\s*$/im.test(progress || "") ||
     (/- State:\s*Failed\s*$/im.test(progress || "") &&
       /- Detail:\s*(?:The review artifact was captured, but durable publication ended in a terminal failure\.|Durable publication exhausted its retry budget and was retained for operator dead-letter recovery\.|The exact review reached a durable terminal failure and needs operator attention\.)\s*$/im.test(
         progress || "",
@@ -4270,20 +4341,8 @@ function classifyGithubIssueCommentWebhook({
   if (!Number.isInteger(commentId) || commentId <= 0) {
     return { accepted: false, reason: "missing comment id" };
   }
-  const association = String(comment.author_association || "").toUpperCase();
   const commandText = commandTextForClawSweeperFastAck(String(comment.body || ""));
   if (action === "deleted" || !commandText) {
-    return {
-      accepted: true,
-      type: "activity",
-      sourceEvent: "issue_comment",
-      sourceAction: action,
-    };
-  }
-  if (
-    !CLAWSWEEPER_ALLOWED_ASSOCIATIONS.has(association) &&
-    !isAuthorReadOnlyGithubWebhookCommand({ comment, issue, commandText })
-  ) {
     return {
       accepted: true,
       type: "activity",
@@ -4311,7 +4370,7 @@ function classifyGithubIssueCommentWebhook({
     sourceAction: action,
     commentAuthor: String(objectValue(comment.user).login || ""),
     commentUrl: String(comment.html_url || ""),
-    maintainerAuthorized: CLAWSWEEPER_ALLOWED_ASSOCIATIONS.has(association),
+    maintainerAuthorized: false,
     ...(commentUpdatedAt
       ? {
           commentUpdatedAt,
@@ -4590,13 +4649,6 @@ function targetDefaultBranch(repo) {
 function isClawsweeperGithubWebhookSender(sender) {
   const login = normalizedLogin(sender.login);
   return CLAWSWEEPER_BOT_LOGINS.has(login);
-}
-
-function isAuthorReadOnlyGithubWebhookCommand({ comment, issue, commandText }) {
-  if (!isClawSweeperReReviewCommandText(commandText)) return false;
-  const commentAuthor = normalizedLogin(objectValue(comment.user).login);
-  const issueAuthor = normalizedLogin(objectValue(issue.user).login);
-  return Boolean(commentAuthor && issueAuthor && commentAuthor === issueAuthor);
 }
 
 function exactReviewQueueNamespace(env): DurableObjectNamespace | null {
@@ -4929,6 +4981,7 @@ const PUBLIC_QUEUE_PARKED_REASONS = [
   "locked_conversation",
   "oversized_pull_request",
   "maintainer_request_required",
+  "security_review_hold",
   "unknown",
 ] as const;
 const PUBLIC_QUEUE_SHED_REASONS = ["backpressure", "scheduled_rate", "unattributed"] as const;
@@ -7795,7 +7848,7 @@ async function activeWorkerSnapshot(
     fetchConcurrency,
     async (run) => {
       try {
-        const jobSnapshot = await workflowJobsForRunSnapshot(env, repo, run.id, github, run);
+        const jobSnapshot = await workflowJobsForRunSnapshot(env, repo, run, github);
         const jobs = jobSnapshot.jobs;
         const activeJobs = jobs.filter((job) => isActiveWorkflowJob(job));
         return {
@@ -7896,22 +7949,28 @@ async function recentWorkerHealth(
   github: GithubJsonReader = (path) => githubJson(env, path),
 ) {
   const cacheKey = `worker-health:v3:${String(repo || "").toLowerCase()}`;
-  const cached = await readStoredJson(env, cacheKey);
-  if (cached) return workerHealthStorageProjection(cached);
-
   const completedRuns = recentWorkerHealthRunSample(runs);
+  const sampleKey = JSON.stringify(
+    completedRuns.map((run) => [String(run.id), run.run_attempt]).sort(),
+  );
+  const cached = await readStoredJson(env, cacheKey);
+  // The repository slot may outlive a rerun. Reuse its aggregate only while
+  // the selected completed attempts are unchanged, or old failures survive it.
+  if (cached?.sample_key === sampleKey) return workerHealthStorageProjection(cached);
+
   const fetchConcurrency = workerHealthFetchConcurrency(env);
   const results = await mapWithConcurrency(
     completedRuns,
     fetchConcurrency,
     async (run) => {
       try {
+        const jobSnapshot = await workflowJobsForRunSnapshot(env, repo, run, github);
         return {
-          attempts: (await workflowJobsForRun(env, repo, run.id, github, run))
+          attempts: jobSnapshot.jobs
             .filter((job) => isCodexWorkerJob(job))
             .map((job) => workerHealthAttempt(run, job))
             .filter(Boolean),
-          error: null,
+          error: jobSnapshot.complete ? null : "worker_health_unavailable",
         };
       } catch (error) {
         return {
@@ -7971,7 +8030,7 @@ async function recentWorkerHealth(
   await writeStoredJson(
     env,
     cacheKey,
-    workerHealthStorageProjection(health),
+    { ...workerHealthStorageProjection(health), sample_key: sampleKey },
     numberFrom(env.WORKER_HEALTH_CACHE_TTL_SECONDS, WORKER_HEALTH_CACHE_TTL_SECONDS),
   );
   return health;
@@ -8243,17 +8302,11 @@ async function mapWithConcurrency<Item, Result>(
   return results;
 }
 
-async function workflowJobsForRun(
-  env,
-  repo,
-  runId,
-  github: GithubJsonReader = (path) => githubJson(env, path),
-  run?: WorkflowRunSummary,
+function boundedWorkflowJobCensus(
+  value: unknown,
+  run: WorkflowRunSummary,
+  claimedComplete: boolean,
 ) {
-  return (await workflowJobsForRunSnapshot(env, repo, runId, github, run)).jobs;
-}
-
-function boundedWorkflowJobCensus(value: unknown, runId, claimedComplete: boolean) {
   const source = Array.isArray(value) ? value : [];
   const limit = WORKER_JOB_PAGE_LIMIT * 100;
   const bounded = source.slice(0, limit);
@@ -8265,7 +8318,8 @@ function boundedWorkflowJobCensus(value: unknown, runId, claimedComplete: boolea
       !Number.isSafeInteger(record.id) ||
       Number(record.id) <= 0 ||
       !Number.isSafeInteger(record.run_id) ||
-      Number(record.run_id) !== Number(runId) ||
+      Number(record.run_id) !== Number(run.id) ||
+      (record.run_attempt !== undefined && record.run_attempt !== run.run_attempt) ||
       seenJobIds.has(Number(record.id))
     ) {
       return false;
@@ -8280,17 +8334,17 @@ function boundedWorkflowJobCensus(value: unknown, runId, claimedComplete: boolea
 export async function workflowJobsForRunSnapshot(
   env,
   repo,
-  runId,
+  run: WorkflowRunSummary,
   github: GithubJsonReader = (path) => githubJson(env, path),
-  run?: WorkflowRunSummary,
 ) {
-  const key = `workflow-jobs:${repo}:${runId}`;
-  const cached = await readStoredJson(env, key);
-  if (Array.isArray(cached)) return boundedWorkflowJobCensus(cached, runId, false);
-  const cachedRecord = objectValue(cached);
-  if (cachedRecord.schema_version === 1 && Array.isArray(cachedRecord.jobs)) {
-    return boundedWorkflowJobCensus(cachedRecord.jobs, runId, false);
+  if (!Number.isSafeInteger(run.run_attempt) || Number(run.run_attempt) < 1) {
+    throw new Error("Workflow run attempt unavailable");
   }
+  const runId = run.id;
+  // Reruns keep their run ID. Bind both caches and pagination to the selected
+  // attempt so a prior terminal job or a newer rerun cannot replace its workers.
+  const key = `workflow-jobs:${repo}:${runId}:${run.run_attempt}`;
+  const cachedRecord = objectValue(await readStoredJson(env, key));
   if (
     cachedRecord.schema_version === 2 &&
     Array.isArray(cachedRecord.jobs) &&
@@ -8302,7 +8356,7 @@ export async function workflowJobsForRunSnapshot(
         : null;
     return boundedWorkflowJobCensus(
       cachedRecord.jobs,
-      runId,
+      run,
       cachedRecord.complete === true &&
         totalCount !== null &&
         cachedRecord.jobs.length === totalCount,
@@ -8313,7 +8367,7 @@ export async function workflowJobsForRunSnapshot(
   let expectedTotalCount: number | null = null;
   for (let page = 1; page <= WORKER_JOB_PAGE_LIMIT; page += 1) {
     const payload = await github(
-      `/repos/${repo}/actions/runs/${runId}/jobs?filter=latest&per_page=100&page=${page}`,
+      `/repos/${repo}/actions/runs/${runId}/attempts/${run.run_attempt}/jobs?per_page=100&page=${page}`,
     );
     if (!Array.isArray(payload?.jobs)) break;
     const pageJobs = payload.jobs;
@@ -8332,9 +8386,10 @@ export async function workflowJobsForRunSnapshot(
       complete = true;
       break;
     }
-    if (jobs.length > expectedTotalCount || pageJobs.length < 100) break;
+    // A short page can precede more jobs; only an empty page stops progress.
+    if (jobs.length > expectedTotalCount || pageJobs.length === 0) break;
   }
-  const census = boundedWorkflowJobCensus(jobs, runId, complete);
+  const census = boundedWorkflowJobCensus(jobs, run, complete);
   const hasActiveWorker = census.jobs.some(
     (job) => isActiveWorkflowJob(job) && isDashboardWorkerJob(job, run),
   );
@@ -8542,7 +8597,11 @@ async function activeWorkflowRunCandidates(
             changedDuringRead = !complete;
             break;
           }
-          if (runs.workflow_runs.length < 100) {
+          // GitHub can return a short page before the declared total is reached.
+          if (
+            runs.workflow_runs.length < 100 &&
+            (expectedTotalCount === null || runs.workflow_runs.length === 0)
+          ) {
             complete = expectedTotalCount === null;
             changedDuringRead = !complete;
             break;
@@ -8712,10 +8771,20 @@ async function attachCiStatus(
   try {
     const pr = await github(`/repos/${item.repository}/pulls/${item.item_number}`);
     if (!pr?.head?.sha) return;
-    const checks = await github(
-      `/repos/${item.repository}/commits/${pr.head.sha}/check-runs?per_page=100`,
+    // A head can carry more than one page of check runs (openclaw PRs often
+    // have 100-300), so read every page before counting failures.
+    const checksPath = (page: number) =>
+      `/repos/${item.repository}/commits/${pr.head.sha}/check-runs?per_page=100&page=${page}`;
+    const first = await github(checksPath(1));
+    const total = Number(first?.total_count);
+    const pageCount =
+      Number.isSafeInteger(total) && total > 100 ? Math.min(10, Math.ceil(total / 100)) : 1;
+    const rest = await Promise.all(
+      Array.from({ length: pageCount - 1 }, (_, index) => github(checksPath(index + 2))),
     );
-    const runs = Array.isArray(checks?.check_runs) ? checks.check_runs : [];
+    const runs = [first, ...rest].flatMap((page) =>
+      Array.isArray(page?.check_runs) ? page.check_runs : [],
+    );
     const failing = runs.filter(
       (check) =>
         check.status === "completed" &&

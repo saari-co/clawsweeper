@@ -1,4 +1,5 @@
 import { primaryBodySourceSha256 } from "./clawsweeper-primary-body.js";
+import type { RequiredDocsSources } from "./issue-docs-close-evidence.js";
 import { sha256 } from "./content-hash.js";
 import { parseOversizedPullRequestEvidence } from "./clawsweeper-oversized-pr-policy.js";
 import { closeReasonText } from "./clawsweeper-close-reasons.js";
@@ -58,6 +59,7 @@ import {
   reviewFindingLocation,
   securityConcernLocation,
   sentence,
+  unprefixedFindingTitle,
 } from "./clawsweeper-review-presentation.js";
 import {
   contextCountText,
@@ -193,7 +195,7 @@ function renderReviewFindingsReportSection(decision: Decision): string {
     decision.reviewFindings
       .map((finding) =>
         [
-          `- **[${priorityLabel(finding.priority)}] ${finding.title}:** \`${reviewFindingLocation(
+          `- **[${priorityLabel(finding.priority)}] ${unprefixedFindingTitle(finding.title)}:** \`${reviewFindingLocation(
             finding,
           )}\``,
           `  - body: ${sentence(finding.body)}`,
@@ -257,9 +259,37 @@ function renderTestingReviewReportSection(decision: Decision): string {
     "",
     testing.lowValueTests.length
       ? testing.lowValueTests
-          .map((test) =>
-            [`- File: ${test.file}`.trimEnd(), `  - Reason: ${test.reason}`.trimEnd()].join("\n"),
-          )
+          .map((test) => {
+            const lines = [
+              `- File: ${test.file}`.trimEnd(),
+              `  - Reason: ${test.reason}`.trimEnd(),
+            ];
+            if ("behaviors" in test) {
+              lines[0] = `- File: ${test.file}:${test.lineStart}-${test.lineEnd}`;
+              for (const { behavior, fault, survivor } of test.behaviors) {
+                lines.push(
+                  `  - Behavior: ${behavior}`,
+                  `    - Fault: ${fault}`,
+                  ...survivor.inputs.map(
+                    (input) =>
+                      `    - Surviving input: ${input.file}:${input.lineStart}-${input.lineEnd}`,
+                  ),
+                  `    - Surviving assertion: ${survivor.file}:${survivor.line} — ${survivor.failure}`,
+                );
+              }
+              return lines.join("\n");
+            }
+            const { survivor } = test;
+            if (survivor && "check" in survivor) {
+              lines.push(
+                `  - Surviving check: ${survivor.check}`,
+                `  - Same regression: ${survivor.regression}`,
+              );
+            } else if (survivor) {
+              lines.push(`  - Why this can go untested: ${survivor.notWorthTesting}`);
+            }
+            return lines.join("\n");
+          })
           .join("\n")
       : "- none",
   ].join("\n");
@@ -460,6 +490,7 @@ export function markdownFor(options: {
   decision: Decision;
   git: GitInfo;
   action: Action;
+  requiredDocsSources?: RequiredDocsSources;
   reviewMode: "propose" | "apply";
   localRange?: boolean;
   snapshotHash: string;
@@ -598,7 +629,7 @@ latest_release_sha: ${options.git.latestRelease?.sha ?? "unknown"}
 fixed_release: ${options.decision.fixedRelease ?? "unknown"}
 fixed_sha: ${options.decision.fixedSha ?? "unknown"}
 fixed_at: ${options.decision.fixedAt ?? "unknown"}
-fixed_pr_url: ${fixedPullRequest?.url ?? "unknown"}
+${options.requiredDocsSources ? `required_docs_sources: ${JSON.stringify(options.requiredDocsSources)}\n` : ""}fixed_pr_url: ${fixedPullRequest?.url ?? "unknown"}
 fixed_pr_number: ${fixedPullRequest?.number ?? "unknown"}
 fixed_pr_title: ${fixedPullRequest ? JSON.stringify(fixedPullRequest.title) : "unknown"}
 fixed_pr_merged_at: ${fixedPullRequest?.mergedAt ?? "unknown"}
@@ -663,6 +694,7 @@ review_structural_cache_hit: false
 item_source_revision: ${options.context.sourceRevision ?? "unknown"}
 reviewed_primary_body_sha256: ${primaryBodySourceSha256(options.context.issue) ?? "unknown"}
 review_timeline_revision: ${options.context.timelineRevision ?? "unknown"}
+review_human_activity_revision: ${options.context.humanActivityRevision ?? "unknown"}
 review_activity_cursor: ${options.context.pullReviewActivityCursor ?? "unknown"}
 close_comment_sha256: ${options.action.closeComment ? sha256(options.action.closeComment) : "none"}
 review_comment_sha256: none

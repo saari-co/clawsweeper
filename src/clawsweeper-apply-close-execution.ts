@@ -1,4 +1,15 @@
 import { sha256 } from "./content-hash.js";
+import {
+  applyBlockingProtectedLabels,
+  isOpenClawStalePr,
+  scheduledAdvisoryLabelHold,
+} from "./clawsweeper-item-policy.js";
+import {
+  hasScheduledSecurityHold,
+  scheduledStalePrScope,
+  STALE_PR_ONLY,
+} from "./scheduled-advisory-policy.js";
+import { reportPublicationPolicy } from "./manual-publication-policy.js";
 import { hiddenPayloadSecurityReview } from "./repair/security-signals.js";
 import { ghPaged } from "./clawsweeper-github-context.js";
 import {
@@ -38,6 +49,7 @@ import {
 import { stableJson } from "./stable-json.js";
 import { asRecord } from "./value-coerce.js";
 import { reviewStartLeaseCommentMarker } from "./review-comment-markers.js";
+import type { CloseAppliedCommentResult } from "./clawsweeper-review-comment-publication.js";
 import {
   frontMatterValue,
   replaceFrontMatterValue,
@@ -170,6 +182,7 @@ interface ApplyCloseExecutionOptions {
   recordApplySkipped: (action: ActionTaken, reason: string) => boolean;
   recordMutation: (parentEventId?: string | null) => void;
   rememberSelfMutationUpdatedAt: (options?: {
+    ownedWriteUpdatedAt?: string | undefined;
     postReviewActivityStartedAtMs?: number;
     requiresReviewedPrActivityCursor?: boolean;
   }) => boolean;
@@ -478,6 +491,39 @@ export function executeApplyClose(
   ): PrCloseCoverageProofGateBlock | null => {
     const source = asRecord(ghJson(["api", `repos/${repo}/issues/${mutationNumber}`]));
     const comments = fetchIssueReviewComments(mutationNumber);
+    if (mutationNumber === number && isOpenClawStalePr(item, closeReason)) {
+      const scoped = reportPublicationPolicy(getMarkdown()) === STALE_PR_ONLY;
+      // Revalidate at the write boundary; labels and security findings can change
+      // after the review or even after we wrote the normal closeout comment.
+      if (
+        !Array.isArray(source.labels) ||
+        !source.labels.every((l) => typeof l === "string" || typeof asRecord(l).name === "string")
+      ) {
+        return { actionTaken: "kept_open", reason: "cannot verify current PR labels" };
+      }
+      const labels = source.labels.map((l) =>
+        typeof l === "string" ? l : String(asRecord(l).name),
+      );
+      const boundary = scheduledStalePrScope(repo, item.kind, labels);
+      if (
+        applyBlockingProtectedLabels(labels, closeReason, item).length ||
+        (scoped && !boundary) ||
+        ((scoped || boundary || scheduledStalePrScope(repo, item.kind, item.labels)) &&
+          (scheduledAdvisoryLabelHold(labels) ||
+            !Array.isArray(source.assignees) ||
+            source.assignees.length > 0 ||
+            hasScheduledSecurityHold(
+              comments,
+              number,
+              frontMatterValue(getMarkdown(), "pull_head_sha"),
+            )))
+      ) {
+        return {
+          actionTaken: "kept_open",
+          reason: "stale PR close acquired a protected label, ownership, or security hold",
+        };
+      }
+    }
     if (source.pull_request)
       comments.push(
         ...ghPaged<Record<string, unknown>>(`repos/${repo}/pulls/${mutationNumber}/comments`),
@@ -622,7 +668,7 @@ export function executeApplyClose(
     }
   }
   logProgress(`closing #${number}`);
-  let closeAppliedCommentReason: string | null = null;
+  let closeAppliedComment: CloseAppliedCommentResult | null = null;
   if (dryRun) {
     const finalImplementationProvenanceBlock = implementedOnMainPullRequestProvenanceApplyBlock(
       getMarkdown(),
@@ -632,7 +678,7 @@ export function executeApplyClose(
     if (finalImplementationProvenanceBlock) {
       return skip("kept_open", finalImplementationProvenanceBlock);
     }
-    closeAppliedCommentReason =
+    closeAppliedComment =
       item.kind === "pull_request" && closeReason !== "oversized_pull_request"
         ? ensureCloseAppliedComment({
             number,
@@ -648,7 +694,7 @@ export function executeApplyClose(
         action: "closed",
         reason: [
           `dry-run: would close as ${closeReasonText(closeReason)}`,
-          closeAppliedCommentReason,
+          closeAppliedComment?.reason,
         ]
           .filter(Boolean)
           .join("; "),
@@ -679,7 +725,7 @@ export function executeApplyClose(
       closePolicyHoldVerified: preNoteBlock.closePolicyHoldVerified === true,
     });
   try {
-    closeAppliedCommentReason =
+    closeAppliedComment =
       item.kind === "pull_request" && closeReason !== "oversized_pull_request"
         ? ensureCloseAppliedComment({
             number,
@@ -706,7 +752,7 @@ export function executeApplyClose(
     throw error;
   }
   if (
-    /^(?:posted|updated) close-applied comment$/.test(closeAppliedCommentReason ?? "") ||
+    /^(?:posted|updated) close-applied comment$/.test(closeAppliedComment?.reason ?? "") ||
     implementationBasedPrClose
   ) {
     // Bind the final close to an immediate structural receipt. This admits
@@ -714,6 +760,7 @@ export function executeApplyClose(
     // activity drift, including when a matching closeout marker preexisted.
     if (
       !rememberSelfMutationUpdatedAt({
+        ownedWriteUpdatedAt: closeAppliedComment?.ownedWriteUpdatedAt,
         postReviewActivityStartedAtMs: closeoutActivityBaselineMs,
         requiresReviewedPrActivityCursor: implementationBasedPrClose,
       })
@@ -804,14 +851,16 @@ export function executeApplyClose(
     }
     let issueCommentReason: string;
     try {
-      issueCommentReason = withPairedIssueMutationLease(currentLinkedIssue.item.number, () =>
-        ensureCloseAppliedComment({
-          number: currentLinkedIssue.item.number,
-          closeReason: linkedIssueCloseReason,
-          markdown: getMarkdown(),
-          itemUrl: currentLinkedIssue.item.url,
-          dryRun,
-        }),
+      issueCommentReason = withPairedIssueMutationLease(
+        currentLinkedIssue.item.number,
+        () =>
+          ensureCloseAppliedComment({
+            number: currentLinkedIssue.item.number,
+            closeReason: linkedIssueCloseReason,
+            markdown: getMarkdown(),
+            itemUrl: currentLinkedIssue.item.url,
+            dryRun,
+          }).reason,
       );
     } catch (error) {
       if (isGitHubRequiresAuthenticationError(error)) {
@@ -1046,7 +1095,7 @@ export function executeApplyClose(
           {
             number,
             action: "closed",
-            reason: [closeReasonText(closeReason), closeAppliedCommentReason]
+            reason: [closeReasonText(closeReason), closeAppliedComment?.reason]
               .filter(Boolean)
               .join("; "),
             ...(emitEventApplyProof ? { terminalStateVerified: true } : {}),

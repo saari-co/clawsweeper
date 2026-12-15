@@ -29,18 +29,23 @@ const publicationReasons = process.argv.includes("--publication-reasons");
 const cachePaths = process.argv.includes("--cache-paths");
 const githubFailures = process.argv.includes("--github-failures");
 const workflowObservations = process.argv.includes("--workflow-observations");
+const workflowAttempts = process.argv.includes("--workflow-attempts");
+const shortCensusPages = process.argv.includes("--short-census-pages");
 const telemetryFailures =
-  workflowObservations || githubFailures || process.argv.includes("--telemetry-failures");
+  shortCensusPages ||
+  workflowAttempts ||
+  workflowObservations ||
+  githubFailures ||
+  process.argv.includes("--telemetry-failures");
 const serveBrowser = process.argv.includes("--serve-browser");
 const workerOnly = serveBrowser || cachePaths || process.argv.includes("--worker-only");
 assert.ok(
   !lifetime || !workerOnly,
   "--lifetime cannot combine with --worker-only or --serve-browser",
 );
-const wranglerBin = process.env.PUBLICATION_PROOF_WRANGLER;
-const wranglerVersion = wranglerBin
-  ? execFileSync(wranglerBin, ["--version"], { encoding: "utf8" }).trim()
-  : "4.131.1";
+const wranglerBin =
+  process.env.PUBLICATION_PROOF_WRANGLER || path.join(root, "node_modules/.bin/wrangler");
+const wranglerVersion = execFileSync(wranglerBin, ["--version"], { encoding: "utf8" }).trim();
 assert.match(base ?? "", /^[a-f0-9]{40}$/, "pass the full approved baseline SHA");
 const proofPath = "docs/proof/status-publication-outcomes";
 const artifacts = path.join(root, ".artifacts/status-publication-outcomes");
@@ -185,15 +190,24 @@ try {
   ]) {
     const preview = await startWorker(label, source);
     if (telemetryFailures) {
-      const { proveTelemetryFailures, proveGithubFailureCauses, proveWorkflowObservations } =
-        await import("./telemetry-failure-proof.mjs");
+      const {
+        proveTelemetryFailures,
+        proveShortCensusPages,
+        proveGithubFailureCauses,
+        proveWorkflowObservations,
+        proveWorkflowAttempts,
+      } = await import("./telemetry-failure-proof.mjs");
       let current = preview;
       const restart = async () => {
         await stopWorker(current);
         current = await startWorker(label, source);
         return current;
       };
-      if (workflowObservations)
+      if (shortCensusPages)
+        results.push(...(await proveShortCensusPages(preview, label, githubFixture, restart)));
+      else if (workflowAttempts)
+        results.push(...(await proveWorkflowAttempts(preview, label, githubFixture, restart)));
+      else if (workflowObservations)
         results.push(...(await proveWorkflowObservations(preview, label, githubFixture, restart)));
       else if (githubFailures)
         results.push(...(await proveGithubFailureCauses(preview, label, githubFixture, restart)));
@@ -300,19 +314,23 @@ try {
   }
   if (capsule) await verifyFiles(root, capsule.candidate_files);
   const summary = {
-    schema: workflowObservations
-      ? "status-workflow-observations-proof/v1"
-      : githubFailures
-        ? "status-github-failures-proof/v1"
-        : telemetryFailures
-          ? "status-telemetry-failures-proof/v1"
-          : publicationReasons
-            ? "publication-reasons-proof/v1"
-            : publicationOrder
-              ? "status-publication-order-proof/v1"
-              : lifetime
-                ? "status-refresh-lifetime-proof/v1"
-                : "status-publication-outcomes-proof/v1",
+    schema: shortCensusPages
+      ? "status-short-census-pages-proof/v1"
+      : workflowAttempts
+        ? "status-workflow-attempts-proof/v1"
+        : workflowObservations
+          ? "status-workflow-observations-proof/v1"
+          : githubFailures
+            ? "status-github-failures-proof/v1"
+            : telemetryFailures
+              ? "status-telemetry-failures-proof/v1"
+              : publicationReasons
+                ? "publication-reasons-proof/v1"
+                : publicationOrder
+                  ? "status-publication-order-proof/v1"
+                  : lifetime
+                    ? "status-refresh-lifetime-proof/v1"
+                    : "status-publication-outcomes-proof/v1",
     base,
     candidate_head: head,
     candidate_dirty: dirty,
@@ -348,53 +366,67 @@ try {
       ? "loopback GitHub fixture only"
       : "denied by fixture",
     browser_proof: browserResults,
-    limits: workflowObservations
+    limits: shortCensusPages
       ? [
-          "Synthetic GitHub observations over real loopback HTTP, native Workerd and SQLite; no production mutations or credentials.",
-          "Proves workflow observation reconciliation and cache persistence, not the production timeout or a healthy queue/Bay composition.",
+          "Real Worker HTTP routes and SQLite with synthetic GitHub pages; no production writes or credentials.",
+          "Proves short-page continuation and missing-row rejection, not complete live GitHub census or incident resolution.",
         ]
-      : telemetryFailures
+      : workflowAttempts
         ? [
-            "Real status collection, loopback HTTP and SQLite cache reuse/restart with synthetic GitHub responses; no credentials or production mutations.",
-            "Proves failure attribution and retention, not the cause or resolution of the production collection stall.",
+            "Synthetic GitHub attempt transitions over real loopback HTTP, native Workerd and SQLite; no production mutations or credentials.",
+            "Proves attempt-bound jobs and health-cache reuse/restart, not production timeout recovery or healthy queue/Bay composition.",
           ]
-        : publicationReasons
+        : workflowObservations
           ? [
-              "Real queue completion, Workerd SQLite and public aggregate route with synthetic leases; no production state or GitHub writes.",
-              "Dedicated API and restart persistence only; no browser, composed-cache or production incident-cause claim.",
+              "Synthetic GitHub observations over real loopback HTTP, native Workerd and SQLite; no production mutations or credentials.",
+              "Proves workflow observation reconciliation and cache persistence, not the production timeout or a healthy queue/Bay composition.",
             ]
-          : publicationOrder
+          : telemetryFailures
             ? [
-                "Synthetic delayed binding writes and edge bodies; real SQLite owner and HTTP status route.",
-                "Does not attribute production staleness, order overlapping HTTP responses, or cover regional clock skew.",
+                "Real status collection, loopback HTTP and SQLite cache reuse/restart with synthetic GitHub responses; no credentials or production mutations.",
+                "Proves failure attribution and retention, not the cause or resolution of the production collection stall.",
               ]
-            : lifetime
+            : publicationReasons
               ? [
-                  "Synthetic held binding and body; the production stalled dependency remains unknown.",
-                  "Both served clients use the real Worker route and their ordinary timers.",
+                  "Real queue completion, Workerd SQLite and public aggregate route with synthetic leases; no production state or GitHub writes.",
+                  "Dedicated API and restart persistence only; no browser, composed-cache or production incident-cause claim.",
                 ]
-              : [
-                  "Synthetic inputs; no production state or timing claim.",
-                  "Corrected-input browser cases isolate browser ingestion using a fixture status route.",
-                  "Worker-route browser cases fetch the real Worker status route; cached reload uses a controlled HTTP 503.",
-                ],
+              : publicationOrder
+                ? [
+                    "Synthetic delayed binding writes and edge bodies; real SQLite owner and HTTP status route.",
+                    "Does not attribute production staleness, order overlapping HTTP responses, or cover regional clock skew.",
+                  ]
+                : lifetime
+                  ? [
+                      "Synthetic held binding and body; the production stalled dependency remains unknown.",
+                      "Both served clients use the real Worker route and their ordinary timers.",
+                    ]
+                  : [
+                      "Synthetic inputs; no production state or timing claim.",
+                      "Corrected-input browser cases isolate browser ingestion using a fixture status route.",
+                      "Worker-route browser cases fetch the real Worker status route; cached reload uses a controlled HTTP 503.",
+                    ],
   };
   await writeFile(
     path.join(
       artifacts,
-      workflowObservations
-        ? "workflow-observations-summary.json"
-        : githubFailures
-          ? "github-failures-summary.json"
-          : telemetryFailures
-            ? "telemetry-failures-summary.json"
-            : publicationReasons
-              ? "publication-reasons-summary.json"
-              : publicationOrder
-                ? "publication-order-summary.json"
-                : lifetime
-                  ? "lifetime-summary.json"
-                  : "worker-summary.json",
+      shortCensusPages
+        ? "short-census-pages-summary.json"
+        : workflowAttempts
+          ? "workflow-attempts-summary.json"
+          : workflowObservations
+            ? "workflow-observations-summary.json"
+            : githubFailures
+              ? "github-failures-summary.json"
+              : telemetryFailures
+                ? "telemetry-failures-summary.json"
+                : publicationReasons
+                  ? "publication-reasons-summary.json"
+                  : publicationOrder
+                    ? "publication-order-summary.json"
+                    : lifetime
+                      ? "lifetime-summary.json"
+                      : "worker-summary.json",
     ),
     JSON.stringify(summary, null, 2) + "\n",
   );
@@ -513,9 +545,8 @@ async function startWorker(label, source) {
   const logPath = path.join(scratch, `${label}.log`);
   const log = createWriteStream(logPath);
   const child = spawn(
-    wranglerBin || "npx",
+    wranglerBin,
     [
-      ...(wranglerBin ? [] : ["--yes", "wrangler@4.131.1"]),
       "dev",
       "--local",
       "--config",
