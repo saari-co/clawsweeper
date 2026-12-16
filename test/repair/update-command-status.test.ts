@@ -8,6 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 
+import { renderClawSweeperQueuedAcknowledgement } from "../../dist/repair/comment-command-text.js";
 import {
   commandReviewLeaseHeadSha,
   exactReviewQueueAuthorityFence,
@@ -1473,8 +1474,12 @@ test("mergeCommandProgressSection replaces existing progress blocks in place", (
 test("terminal command progress releases its command-owned review lease", () => {
   const body = mergeCommandProgressSection(
     [
-      "<!-- clawsweeper-command-ack:4466201487 -->",
-      "Exact review queued.",
+      renderClawSweeperQueuedAcknowledgement(
+        4466201487,
+        "<!-- clawsweeper-command-status:42:re_review:fixture -->",
+      ),
+      "",
+      "> Exact review queued.",
       "<!-- clawsweeper-command-progress:start -->",
       "Re-review progress:",
       "- State: Review in progress",
@@ -1492,6 +1497,8 @@ test("terminal command progress releases its command-owned review lease", () => 
   );
 
   assert.match(body, /- State: Complete/);
+  assert.doesNotMatch(body, /^Exact review queued\.$/m);
+  assert.match(body, /^> Exact review queued\.$/m);
   assert.doesNotMatch(body, /clawsweeper-review-status:started/);
   assert.doesNotMatch(body, /clawsweeper-command-review-lease/);
   assert.match(body, /clawsweeper-command-ack:4466201487/);
@@ -1529,7 +1536,17 @@ test("queue-owned command progress exposes one hidden lease and failure removes 
   });
   assert.match(active, /clawsweeper-review-status:started item=42/);
   assert.match(active, /clawsweeper-command-review-lease item=42/);
-  const failed = mergeCommandProgressSection(active, {
+  const waiting = mergeCommandProgressSection(active, {
+    state: "Waiting for publication",
+    detail: "",
+    runUrl: "",
+  });
+  assert.match(waiting, /- State: Waiting\n/);
+  assert.equal(
+    waiting.slice(waiting.indexOf("<!-- clawsweeper-review-status:")),
+    active.slice(active.indexOf("<!-- clawsweeper-review-status:")),
+  );
+  const failed = mergeCommandProgressSection(waiting, {
     state: "Failed",
     detail: "Retry later.",
     runUrl: "https://github.com/openclaw/clawsweeper/actions/runs/1",

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { parseDecision, reviewAutomationMarkersFromReport } from "../dist/clawsweeper.js";
 import { reportReviewDecision } from "../dist/report-review-decision.js";
+import { updateReviewRecordDecision } from "../dist/review-record.js";
 import type {
   PrRating,
   ProductReview,
@@ -44,9 +45,26 @@ const overridesIntent: ProvenanceEntry = {
   originalReason: "Reload drops drafts so stale drafts cannot overwrite server state.",
   verdict: "overrides_without_reason",
 };
+const behavior = {
+  behavior: "Reload returns the stored draft.",
+  fault: "Return an empty draft for a populated session.",
+  survivor: {
+    file: "test/reload.test.ts",
+    line: 42,
+    assertion: 'expect(result.draft).toBe("saved");',
+    failure: "The original draft must be returned.",
+    inputs: [
+      { file: "test/reload.test.ts", lineStart: 40, lineEnd: 41, sourceLine: 'save("saved");' },
+    ],
+  },
+};
 const lowValueTest = (index: number) => ({
   file: `test/reload-${index}.test.ts`,
-  reason: "Asserts mock call counts instead of behavior.",
+  lineStart: 8,
+  lineEnd: 8,
+  sourceLines: ['  expect(result.draft).toBe("saved");'],
+  reason: "The second draft-value assertion repeats the reload contract.",
+  behaviors: [behavior],
 });
 
 function tiers(rating: PrRating) {
@@ -85,6 +103,29 @@ test("decision parsing rejects invalid product, provenance, and testing values",
       { testingReview: { ...shippedTesting, lowValueTests: [{ file: "a.test.ts" }] } },
       /lowValueTests\[0\]\.reason/,
     ],
+    ...[[], [{ ...behavior, fault: " " }], [{ ...behavior, survivor: {} }]].map(
+      (behaviors): [Record<string, unknown>, RegExp] => [
+        {
+          testingReview: { ...shippedTesting, lowValueTests: [{ ...lowValueTest(1), behaviors }] },
+        },
+        /lowValueTests\[0\]\.behaviors/,
+      ],
+    ),
+    ...[
+      undefined,
+      { check: "test/reload.test.ts:42", regression: "Both fail." },
+      { notWorthTesting: "Private detail." },
+    ].map((survivor): [Record<string, unknown>, RegExp] => [
+      {
+        testingReview: {
+          ...shippedTesting,
+          lowValueTests: [
+            { file: "a.test.ts", reason: "Remove it", ...(survivor ? { survivor } : {}) },
+          ],
+        },
+      },
+      /lowValueTests\[0\]/,
+    ]),
     [{ testingReview: undefined }, /testingReview must be an object/],
   ];
   for (const [overrides, error] of cases) {
@@ -95,7 +136,7 @@ test("decision parsing rejects invalid product, provenance, and testing values",
 test("report round trip preserves product, provenance, and testing reviews", () => {
   const testingReview = {
     proofPath: "in_process_harness",
-    lowValueTests: [1, 2].map(lowValueTest),
+    lowValueTests: [lowValueTest(1), lowValueTest(2)],
     missingE2e: "Reload the real web UI with an unsaved draft.",
   } satisfies TestingReview;
   const provenance = [
@@ -117,7 +158,13 @@ test("report round trip preserves product, provenance, and testing reviews", () 
     changeExample: { ...changeExample, before: "The draft\n  is lost." },
     productReview: { ...productReview, reason: "Works as designed;\nthe user prefers a change." },
     provenance,
-    testingReview,
+    testingReview: {
+      ...testingReview,
+      lowValueTests: testingReview.lowValueTests.map((cut) => ({
+        ...cut,
+        interchangeableWith: null,
+      })),
+    },
   });
   const decision = reportReviewDecision(report);
   assert.deepEqual(decision.changeExample, changeExample);
@@ -127,6 +174,45 @@ test("report round trip preserves product, provenance, and testing reviews", () 
   });
   assert.deepEqual(decision.provenance, provenance);
   assert.deepEqual(decision.testingReview, testingReview);
+  const legacyCut = {
+    file: "test/reload-3.test.ts",
+    reason: "Remove the cache-helper call count.",
+  };
+  for (const cut of [
+    legacyCut,
+    { ...legacyCut, survivor: { check: "test/reload.test.ts:42", regression: "Drops the draft." } },
+    { ...legacyCut, survivor: { notWorthTesting: "Private detail." } },
+  ]) {
+    const legacyReport = updateReviewRecordDecision(report, () => ({
+      testingReview: { ...testingReview, lowValueTests: [cut] },
+    }));
+    assert.deepEqual(reportReviewDecision(legacyReport).testingReview.lowValueTests, [cut]);
+  }
+  const { sourceLines: _sourceLines, ...oldRange } = lowValueTest(3);
+  const mixedReview = { ...testingReview, lowValueTests: [oldRange, lowValueTest(2)] };
+  assert.throws(
+    () => parseDecision(pullRequestDecision({ testingReview: mixedReview })),
+    /sourceLines/,
+  );
+  const oldReport = updateReviewRecordDecision(report, () => ({ testingReview: mixedReview }));
+  assert.deepEqual(
+    reportReviewDecision(oldReport).testingReview.lowValueTests,
+    mixedReview.lowValueTests,
+  );
+  assert.match(
+    renderReviewCommentFromReport(oldReport, "none"),
+    /- Suggested test cut `test\/reload-3\.test\.ts:8-8`/,
+  );
+  const comment = renderReviewCommentFromReport(report, "none");
+  for (const field of [
+    behavior.behavior,
+    behavior.fault,
+    "test/reload.test.ts:42",
+    behavior.survivor.failure,
+  ]) {
+    assert.ok(comment.includes(field));
+    assert.ok(report.includes(field));
+  }
   for (const line of [
     "product_kind: preference",
     "product_worth: no",
@@ -137,6 +223,33 @@ test("report round trip preserves product, provenance, and testing reviews", () 
   ]) {
     assert.ok(report.includes(`\n${line}\n`), line);
   }
+});
+
+test("one uncovered behavior withholds only its own deletion", () => {
+  const cut = lowValueTest(1);
+  const testingReview = {
+    ...shippedTesting,
+    lowValueTests: [
+      {
+        ...cut,
+        interchangeableWith: null,
+        behaviors: [
+          behavior,
+          {
+            behavior: "An empty session has no draft.",
+            fault: "Return the last session's draft.",
+            survivor: null,
+          },
+        ],
+      },
+      { ...lowValueTest(2), interchangeableWith: null },
+    ],
+  };
+  const report = generatedCompatibilityReport("sufficient", { testingReview });
+  assert.deepEqual(reportReviewDecision(report).testingReview.lowValueTests, [lowValueTest(2)]);
+  const comment = renderReviewCommentFromReport(report, "none");
+  assert.doesNotMatch(comment, /reload-1\.test/);
+  assert.match(comment, /reload-2\.test/);
 });
 
 function readiness(overrides: Record<string, unknown>) {
@@ -213,7 +326,10 @@ test("an unexplained provenance override needs changes, not a block", () => {
 
 test("low-value tests are listed without blocking readiness", () => {
   const result = readiness({
-    testingReview: { ...shippedTesting, lowValueTests: [lowValueTest(1)] },
+    testingReview: {
+      ...shippedTesting,
+      lowValueTests: [{ ...lowValueTest(1), interchangeableWith: null }],
+    },
   });
   assert.match(result.comment, /## Before merge\s+None\./);
   assert.equal(result.state, "ready");

@@ -194,9 +194,61 @@ test("manual publication stays queue-owned and excludes router and implementatio
   );
   assert.equal(admission.if, "${{ steps.mode.outputs.manual_explicit == 'true' }}");
   assert.match(admission.run, /manual-review-enqueue\.js/);
-  assert.match(source, /publication_policy.*record_comment_only.*failed_review_shard_recovery/);
   assert.doesNotMatch(source, /AUTO_IMPLEMENT_ISSUES/);
 });
+
+test(
+  "batch routing excludes both restricted policies without disabling ordinary routing",
+  { skip: process.platform === "win32" },
+  () => {
+    const start = source.indexOf('lifecycle_terminal=""');
+    const end = source.indexOf("\n            fi\n", start);
+    assert.ok(start >= 0 && end > start);
+    const selection = source.slice(start, end + "\n            fi\n".length);
+    const root = mkdtempSync(join(tmpdir(), "restricted-batch-routing-"));
+    const outcome = join(root, "outcome.json");
+    writeFileSync(outcome, JSON.stringify({ disposition: { routableSyncExpected: true } }));
+    try {
+      for (const [policy, action, expected] of [
+        ["record_comment_only", "manual_explicit_review", "not_required:false"],
+        ["record_comment_only", "scheduled_normal_backfill", "not_required:false"],
+        ["scheduled_stale_pr_only", "scheduled_normal_backfill", "not_required:false"],
+        ["", "failed_review_shard_recovery", "not_required:false"],
+        ["", "opened", "durable:true"],
+      ]) {
+        const result = execFileSync(
+          "bash",
+          [
+            "-c",
+            "set -euo pipefail; gh() { router_called=true; }; pnpm() { :; }; for case in once; do " +
+              selection +
+              '\nprintf "%s:%s" "$lifecycle_router_outcome" "${router_called:-false}"; done',
+          ],
+          {
+            encoding: "utf8",
+            env: {
+              PATH: process.env.PATH,
+              publication_policy: policy,
+              source_action: action,
+              receipt_outcome: "accepted",
+              outcome_kind: "eligible",
+              outcome_path: outcome,
+              GITHUB_REPOSITORY: "fixture/producer",
+              target_repo: "openclaw/openclaw",
+              target_branch: "main",
+              item_number: "2",
+              CLAWSWEEPER_COMMENT_LOOKBACK_MINUTES: "180",
+              CLAWSWEEPER_COMMENT_MAX_COMMENTS: "1000",
+            },
+          },
+        );
+        assert.equal(result, expected, `${policy}:${action}`);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
 
 for (const targetBranch of ["release/proof", ""]) {
   test(
@@ -682,7 +734,7 @@ test("batch workflow signs queue ownership, isolates item failures, and commits 
   const lifecycleHandoff = source.indexOf("post-effect --route terminal-disposition");
   const postEffectsComplete = source.indexOf(".postEffectsComplete = true");
   assert.ok(lifecycleHandoff >= 0 && lifecycleHandoff < postEffectsComplete);
-  assert.doesNotMatch(source, /TARGET_GH_TOKEN/);
+  assert.match(source, /TARGET_GH_TOKEN: \$\{\{ steps\.target-token\.outputs\.token \}\}/);
   assert.doesNotMatch(source, /lifecycle\/command-ack\/attempt/);
   assert.doesNotMatch(source, /repair:update-command-status/);
   assert.match(source, /post-effect --route enqueue --payload/);
@@ -955,6 +1007,7 @@ for (const mode of [
   "forbidden",
   "corrupt",
   "read-timeout",
+  "startup-timeout",
 ]) {
   test(`batch preparation retains ${mode} no-mutation outcomes`, () => {
     runHydrationProof({ mode, unrelatedRecords: 0 });

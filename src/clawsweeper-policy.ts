@@ -15,12 +15,14 @@ import type {
   CloseReason,
   Confidence,
   DataModelCompatibility,
+  Decision,
   DecisionKind,
   FeatureShowcaseStatus,
   FixedPullRequestSource,
   ImpactLabelName,
   ImplementationComplexity,
   ItemCategory,
+  ItemKind,
   MaturityLabelName,
   MergeRiskOptionCategory,
   OverallCorrectness,
@@ -239,6 +241,14 @@ export const PR_STATUS_LABELS = [
   description: string;
 }[];
 export const PR_STATUS_LABEL_NAMES = new Set<string>(PR_STATUS_LABELS.map((label) => label.name));
+// Shared by issue review and the independent PR classifier.
+// Calibration incident: https://github.com/openclaw/openclaw/pull/203895
+// A CI package-inspection timeout was incorrectly labeled as end-user UX friction.
+export const CLASSIFICATION_RUBRIC =
+  "Labels, UX override first: a non-technical first-time or community user blocked in website/download/install/update/setup/onboarding/auth/provider setup/first useful run/in-product recovery with no in-product way forward (recovery needs terminal commands, config or file edits, log inspection, internal knowledge, or maintainer/support help) is `P0` plus `impact:ux-release-blocker`. Recoverable docs/support/guessing paths are `P1`/`P2` plus `impact:ux-friction`; cosmetic or fully recoverable in-product confusion is `P2`/`P3`; advanced or power-user terminal/config workflows are not promoted. Otherwise choose `triagePriority` from user impact, severity, confidence, and urgency for the whole item, separately from finding priorities and repairability; failing, pending, or flaky CI raises it only for user-facing automation failures or diff-caused urgent regressions. Developer/maintainer CI, test, or release-workflow inconvenience is not end-user UX friction or a UX release blocker by itself: require a concrete affected product-user path, not merely a slower check, maintainer workaround, or delayed pipeline. A workflow may still cause real user impact when the evidence establishes broken delivered artifacts or a user-facing automation failure; classify that demonstrated impact rather than inferring it from CI alone. Prefer `impact:ux-release-blocker` over `impact:ux-friction` when the same evidence supports both and a specific label over `other`, claim no more certainty than the evidence. " +
+  // https://github.com/openclaw/openclaw/pull/208554 changed speech normalization with the same model selected.
+  "For `impact:auth-provider`, identify the affected authentication flow, provider route, model choice, or SecretRef resolution. A dependency update or an output change within the same selected provider or model is insufficient on its own. If no specific label fits, use `impact:other` for meaningful impact outside the taxonomy or leave impact empty.";
+
 export const PRIORITY_LABELS = [
   {
     priority: 0,
@@ -768,6 +778,56 @@ export const ROOT_CAUSE_RELATIONSHIPS = new Set<RootCauseRelationship>([
   "security_route",
   "needs_human",
 ]);
+// These fields belong to the full report, not the model's task for this item.
+// The schema omits exactly the keys that the model parser supplies here.
+export const MODEL_DECISION_DEFAULTS = {
+  pull_request: {
+    triagePriority: "none",
+    impactLabels: [],
+    maturityLabels: [],
+    autoImplementationCandidate: "none",
+  },
+  issue: {
+    changeExample: { scenario: "", before: "", after: "" },
+    systemContext: "",
+    architectureDiagram: "",
+    mergeRiskLabels: [],
+    mergeRiskOptions: [],
+    reviewMetrics: [],
+    productReview: {
+      kind: "not_applicable",
+      userProblem: "",
+      fixScope: "not_applicable",
+      worthIt: "not_applicable",
+      reason: "No patch to assess.",
+    },
+    provenance: [],
+    testingReview: { proofPath: "not_applicable", lowValueTests: [], missingE2e: "" },
+    reviewFindings: [],
+    realBehaviorProof: {
+      status: "not_applicable",
+      summary: "Issue triage does not require PR proof.",
+      evidenceKind: "not_applicable",
+      needsContributorAction: false,
+      dataModelCompatibility: "not_applicable",
+    },
+    prRating: {
+      proofTier: "NA",
+      patchTier: "NA",
+      overallTier: "NA",
+      summary: "Issues have no PR rating.",
+      nextSteps: [],
+    },
+    featureShowcase: { status: "none", reason: "Not a pull request." },
+    overallCorrectness: "not a patch",
+    nextStep: { kind: "none", text: "" },
+  },
+} satisfies Record<ItemKind, Partial<Decision>>;
+
+export function modelReviewLabelApplies(kind: ItemKind, label: ReviewLabelName): boolean {
+  return MERGE_RISK_LABELS.some(({ name }) => name === label) === (kind === "pull_request");
+}
+
 export const DECISION_SCHEMA_KEYS = new Set([
   "decision",
   "closeReason",
@@ -811,6 +871,7 @@ export const DECISION_SCHEMA_KEYS = new Set([
   "featureShowcase",
   "overallCorrectness",
   "overallConfidenceScore",
+  "incidentalDocsPages",
   "fixedRelease",
   "fixedSha",
   "fixedAt",
@@ -883,7 +944,14 @@ export const PROVENANCE_ENTRY_SCHEMA_KEYS = new Set([
   "verdict",
 ]);
 export const TESTING_REVIEW_SCHEMA_KEYS = new Set(["proofPath", "lowValueTests", "missingE2e"]);
-export const LOW_VALUE_TEST_SCHEMA_KEYS = new Set(["file", "reason"]);
+export const LOW_VALUE_TEST_SCHEMA_KEYS = new Set([
+  "file",
+  "reason",
+  "lineStart",
+  "lineEnd",
+  "sourceLines",
+  "behaviors",
+]);
 export const FEATURE_SHOWCASE_SCHEMA_KEYS = new Set(["status", "reason"]);
 export const ROOT_CAUSE_CLUSTER_SCHEMA_KEYS = new Set([
   "confidence",

@@ -2,6 +2,7 @@ import { renderReviewCommentFromReport } from "../dist/clawsweeper-report-commen
 import assert from "node:assert/strict";
 import test from "node:test";
 import { parseDecision, reviewAutomationMarkersFromReport } from "../dist/clawsweeper.js";
+import { prStatusLabelKindFromReport } from "../dist/clawsweeper-label-policy.js";
 import {
   compatibilityField,
   compatibilityReport as legacyCompatibilityReport,
@@ -52,7 +53,7 @@ test("accepted persistent-state design needs no landing sign-off but still needs
       comment,
       /## Decision needed|Resolve maintainer decision|Complete next step/,
     );
-    assert.match(comment, /## Findings\n\nNone\./);
+    assert.doesNotMatch(comment, /## Findings\n\nNone\./);
     assertHold(report, compatibility === "insufficient");
     if (compatibility === "sufficient") {
       assert.match(comment, /## Before merge\s+None\./);
@@ -94,6 +95,74 @@ test("sufficient compatibility preserves an undecided plugin API direction", () 
   assert.doesNotMatch(comment, /Resolve maintainer decision/);
   assert.doesNotMatch(reviewAutomationMarkersFromReport(report), /clawsweeper-verdict:pass/);
 });
+
+test("the contributor can submit runtime and stored-data evidence together without clearing either gate", () => {
+  const summary = "Attach the redacted stable-to-candidate Linux capture.";
+  const report = compatibilityReport({
+    summary,
+    compatibility: "insufficient",
+    metadata: {
+      real_behavior_proof_status: "insufficient",
+      real_behavior_proof_needs_contributor_action: "true",
+    },
+  });
+  const comment = renderReviewCommentFromReport(report, "none");
+  assert.match(comment, /Blocked before merge - 1 item remains/);
+  const [checkbox] = comment.match(/^- \[ \] .+$/gm) ?? [];
+  assert.ok(checkbox?.includes(summary) && checkbox.includes("existing data"));
+  assert.equal(
+    prStatusLabelKindFromReport(report, { comments: [], timeline: [] }, []),
+    "needs_proof",
+  );
+});
+
+const upgradeAction = "Add data-model compatibility proof";
+const upgradeDetail =
+  "The review found that existing stored data may not work after upgrade. Show that existing data still loads and works with this change.";
+const upgradeBeforeMerge = "Add data-model compatibility proof before merge";
+const separateRepair =
+  "Add data-model compatibility proof before merge and fix concurrent save retries.";
+for (const { name, nextSteps, decision } of [
+  { name: "no step", nextSteps: [] },
+  { name: "the compatibility title", nextSteps: [upgradeAction] },
+  { name: "the compatibility title with a merge deadline", nextSteps: [upgradeBeforeMerge] },
+  { name: "the compatibility detail", nextSteps: [upgradeDetail] },
+  {
+    name: "the full compatibility checkbox as a queued correction",
+    nextSteps: [`${upgradeAction}: ${upgradeDetail}`],
+    decision: {
+      overallCorrectness: "patch is incorrect",
+      workCandidate: "queue_fix_pr",
+      workReason: "Supply the missing upgrade run.",
+    },
+  },
+  { name: "the deadline and a separate repair", nextSteps: [upgradeBeforeMerge, separateRepair] },
+]) {
+  test(`a low patch grade with ${name} routes upgrade proof once to the author`, () => {
+    const report = generatedCompatibilityReport("insufficient", {
+      ...decision,
+      prRating: {
+        proofTier: "C",
+        patchTier: "D",
+        overallTier: "D",
+        summary: "Existing data still needs an upgrade run.",
+        nextSteps,
+      },
+    });
+    const comment = renderReviewCommentFromReport(report, "none");
+    assert.match(comment, /- \[ \] \*\*Add data-model compatibility proof\*\*/);
+    if (nextSteps.includes(separateRepair)) {
+      assert.match(comment, /Blocked before merge - 2 items remain/);
+      assert.ok(comment.includes(`- [ ] **Improve patch quality** - ${separateRepair}`));
+    } else {
+      assert.match(comment, /Blocked before merge - 1 item remains/);
+    }
+    assert.equal(
+      prStatusLabelKindFromReport(report, { comments: [], timeline: [] }, []),
+      "waiting_on_author",
+    );
+  });
+}
 
 function assertHold(report: string, held: boolean) {
   const comment = renderReviewCommentFromReport(report, "none");

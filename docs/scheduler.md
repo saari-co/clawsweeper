@@ -32,7 +32,11 @@ manifest with `failure.stage: agent_input_scan` and `retryable: false`, using
 `failure.reason_code` verbatim. The accepted scanner reasons are
 `scanner_unavailable`, `scanner_failed`, `findings`, `deadline`, `staging_limit`,
 `incomplete_source`, `source_drift`, `unsafe_path`, and `unsupported_content`;
-`source_incompatible` remains a separate terminal source-preparation reason.
+`source_incompatible` remains a separate terminal source-preparation reason. A
+pull request head whose tracked files exceed the review checkout's fixed file or
+byte limit reports `source_incompatible`, since the same head always fails the
+same way. Too little runner disk stays `review_checkout_unavailable` and is
+retried.
 Operators can follow the [input-scan diagnostic inspection recipe](input-scan-diagnostics.md)
 from the failed workflow summary without reading raw scanner logs.
 The shared allowlist lives in `src/exact-review-failure-reason.ts`. Exit codes
@@ -68,7 +72,14 @@ run does not. The manual API also accepts named request IDs; use a new unique ID
 for each explicit retry. The failed ID remains fenced on the held decision even
 after delivery receipts expire. An intentional `EXACT_REVIEW_RETRY_POLICY_EPOCH` change permits
 the next automatic admission without inheriting failed command context;
-ordinary deployments, model changes, and prompt changes do not.
+ordinary deployments, model changes, and prompt changes do not. A quiet item
+may never get another automatic offer, so the queue alarm also releases holds
+from an older epoch itself, oldest first, into free dispatch slots: it stops
+once active reviews plus ready pending reviews reach queue capacity. Backed-off
+pending reviews hold no slot. A released hold is a new admission: it gets a
+new revision and lifecycle record, because the refused revision already ended. It skips holds with command context and explicit or manual requests,
+which still need a fresh request. Dispatch admission reads the live target
+first, so a released hold on a closed item ends without a review run.
 
 Untargeted workflow-dispatch sweeps, including automatic continuations, feed
 the same queue as scheduled intake. Their branch, prompt, and timeout options
@@ -306,14 +317,31 @@ set by admission or lease acquisition.
 
 Maintainer-authored and `maintainer`-labeled items created before 2026-10-15
 03:50 UTC (`MAINTAINER_AUTOMATIC_FIRST_REVIEW_FROM`) require an explicit review
-request; newer ones are admitted like everyone else's. Automatic intake,
+request for the first review; newer ones are admitted like everyone else's.
+An open older issue with a verified completed review in its canonical open
+record is eligible on the ordinary issue schedule. The queue checks the same
+repository and issue number before allowing record/comment-only publication.
+An explicit maintainer batch selection also qualifies as the first-review
+request; it needs no prior record. For both that batch and an otherwise eligible
+scheduled repeat, assignment alone does not block publication. The first review
+can create the durable comment; later reviews update it. Even a fix verified on
+main is a verdict for the assignee, not permission to change the issue. Security,
+manual-review, and other independent holds still apply. This does not change
+the separate assignment guard for scheduled advisory reviews.
+A superseded maintainer hold is retired, not dispatched: the next due offer
+still competes for normal capacity. Other holds and PR behavior do not change.
+Automatic intake,
 scheduled selection, claimed reviews, and hosted publication apply this policy,
 and an unknown creation time keeps the request rule. The periodic parked-item
 check releases a `maintainer_request_required` hold once the live item no
 longer requires a request. A verified request stays open while the queue
-finishes answering it: when the item changes before the request's review
-fully applies, including a close check that drifts after the durable review
-comment synced, the queue requeues that generation in place instead of
+finishes answering it. When a PR source event supersedes a requested review,
+the successor reviews the latest source under the same request, including when
+the event arrives during the acknowledgement write. Converting a PR to draft
+keeps the running lease and carries the request to the successor revision, so
+marking the PR ready again can finish the same request. When the item changes
+before the request's review fully applies, including a close check that drifts
+after the durable review comment synced, the queue requeues that generation in place instead of
 finalizing the command, keeping the command status and verification, and the
 retry continues the same request. When the review's publication was deferred,
 its publisher requeues the claimed decision instead; the queue keeps the
@@ -326,17 +354,17 @@ still-current request and keeps its newer source. An active, parked, or
 request-bearing queued review stays untouched. The publisher's lifecycle
 `requeue` then stands only when a review at the item admitted the same request
 after the request's review; otherwise the queue records the request as
-superseded, so its status still gets a terminal answer. Any other source-drift
-requeue keeps the command
-status but not the verification: the queue enforces this whenever it loads an
-item, so a requeue that found no queued item, including one persisted before
+superseded, so its command status ends as `Superseded` rather than `Complete`.
+Any other source-drift requeue keeps the command status but not the verification:
+the queue enforces this whenever it loads an item, so a requeue that found no
+queued item, including one persisted before
 this rule, cannot let a finished or replaced request authorize another review.
 Both continuation prefixes are queue-owned: `/enqueue` rejects a caller delivery
 id that uses either one as `reserved_delivery_id`. When a retry that still
 carries a request is skipped because it lacks that verification, its review job
 answers the request's status as "Waiting" with a request to re-review, so the
 status never stays "Review in progress". A push after the request is
-answered and a scheduled pass also need a new request.
+answered and a scheduled PR pass also need a new request.
 The direct webhook posts one opt-in reminder per older maintainer item, only when
 it is opened or marked ready for review; the target dispatcher posts none.
 Edits, pushes, and sweeps do not post reminders. Request reviews only when
@@ -451,6 +479,9 @@ If a successful exact-review run loses its completion callback, reconciliation
 uses the saved lease's accepted or deduplicated direct-publication receipt and
 requeue plan to preserve one owed source-drift review. The terminal `requeue`
 disposition is recorded before completion and stays on the old fenced revision.
+When generation fails and the queue retries the same revision, the successful
+retry's direct router receipt can finish the original command. A delayed receipt
+from the failed run cannot answer it.
 A superseded receipt cannot authorize a requeue; a newer command keeps its
 current decision and revision through the ordinary finishing path.
 The terminal-run backstop retains its `*/15 * * * *` schedule. Event-triggered
@@ -516,15 +547,22 @@ exclusion reason but cannot be resolved or fresh-recovered by this background
 reconciliation path.
 Publication dead letters whose recorded pull-request head no longer matches the
 live head are never replayed or resolved from head drift alone. The reconciler
-may resolve them as superseded only when the existing HMAC-authenticated
+resolves them as superseded when the existing HMAC-authenticated
 canonical-record read for the same target contains a complete review at that
 live head, then rechecks the same open GitHub node and head immediately before
 the guarded resolution. Each cycle checks at most ten such targets and resolves at most 20
-rows per target; missing or mismatched evidence remains open as
-`head_mismatch_unproven`. `tuple_protocol_invalid` and `workflow_cancelled`
-rows are excluded from this path. Executed resolutions retain an audit note
+rows per target. The path applies whatever ended the old-head run,
+including `tuple_protocol_invalid` and `workflow_cancelled`: an older-head
+artifact never publishes once a newer-head review is canonical. Executed resolutions retain an audit note
 with the newer head and canonical endpoint and increment the publication
 completed and superseded totals; dry runs perform no mutation.
+Without that evidence, the older head can never review again, so the target
+takes the ordinary bounded fresh-recovery path at the live head the operator
+observed: one stale row becomes a fresh review there (as a queued command
+advances after a push), its other rows resolve as duplicates, and recovery stops
+if the head moves before the guarded mutation. Queue admission then decides the
+review like any other: it runs, is dropped as already reviewed, or parks behind
+a hold such as `maintainer_request_required`. A command keeps its obligation.
 This drains the existing queue state and does not add a dashboard health input
 or an OpenClaw Bay action: Bay remains observer-only.
 GitHub throttle deferrals use the same per-item jitter band when the queue turns
@@ -557,6 +595,10 @@ cursor, and exits successfully so a later scheduled or continuation cycle can
 retry it. This applies to comment-only sync and close-mode apply. Folder
 reconciliation also defers before mutation when its open-item scan is
 rate-limited; ordinary non-rate-limit failures remain fatal.
+Open-item scans (reconciliation, planning and hot intake) follow the
+`rel="next"` cursor link GitHub returns with each page rather than numbered
+`page=` reads, which GitHub refuses from page 100 (10,000 rows) with HTTP 422.
+`max_pages` still bounds how many pages a scan reads.
 The source fallback publication minimum, base, and maximum are 4, 24, and 48,
 but production overrides them to 8, 32, and 32, independently of the larger
 80-review ceiling. The adaptive controller
@@ -845,13 +887,24 @@ ClawSweeper's own post-review writes can feed hot intake. Separately, `review_ru
 any item claims more than `EXACT_REVIEW_RUNAWAY_REVIEWS_PER_DAY` reviews in a
 trailing day. [Automation limits](limits.md) owns both rules.
 
-Two deterministic no-ops are held instead of re-offered. Scheduled planning
+Three deterministic no-ops are held instead of re-offered. Scheduled planning
 skips open-but-locked conversations, because their review run can only
-complete as a guarded no-op. The queue also keeps a completed locked or
+complete as a guarded no-op. Hot intake also skips an already-reviewed issue
+whose latest activity is ClawSweeper's own review write, checked with the same
+durable-source ownership test the claim-time no-op uses; its normal cadence
+review stays with backfill. The queue also keeps a completed locked or
 oversized-PR generation parked as `locked_conversation` or
 `oversized_pull_request`, so other automatic producers and ClawSweeper's own
 lease-comment writes on an oversized PR cannot reclaim it. Organic events,
 commands, a pushed head, and parked-review reconciliation release the hold.
+
+Apply posts its own mutation lease comment only right before its first write to an
+item, and deletes it when the item is done. Deleting a comment moves the item's
+`updated_at` and leaves no live trace, and GitHub can still return the old value
+on a read right after the delete. So a visit that writes nothing (for example a
+close proposal kept open for a maintainer decision) must not post one, or the
+next apply visit reads its own lease as source drift and requeues a review. A
+visit that writes can cause one such requeue; the following visit writes nothing.
 
 Exact PR review marks ClawSweeper's own acknowledgement comment
 (`clawsweeper-pr-ack`) complete after the review snapshot and before direct
@@ -1012,7 +1065,53 @@ active status is paginated so fleets above 100 runs remain fully counted.
 
 The planner considers only open issues and PRs that pass `shouldPlanItem`.
 Protected labels and other non-reviewable items are skipped before Codex work is
-allocated. Scheduled scans also skip open-but-locked conversations; an
+allocated, with one hosted scheduled-feed exception on `openclaw/openclaw`:
+`impact:security`, `security-sensitive-changed`, and
+`merge-risk: 🚨 security-boundary` may enter scheduled review with restricted publication. The workflow opts
+into this exception with `plan --scheduled-read-only-advisory`; ordinary
+`plan`, standalone `review`, explicit requests, and other repositories retain
+their existing admission rules. The stale-close exception below changes only
+PR close evaluation; merge protection is unchanged.
+
+These candidates still pass the normal due calculation, rate limits, live
+ownership/lock checks, older-maintainer request gate, initial PR quiet window,
+and one automatic completed review per PR. The audit's 233/450 newly visible
+items are not a due-review count or a request to re-review them. Completed PRs
+still need a fresh explicit request. Issue cadence remains unchanged.
+
+Except for the stale-PR policy below, the scheduled enqueuer stamps
+`publicationPolicy=record_comment_only` on this cohort without changing its scheduled source action or making it an explicit
+request. It requires the Worker's signed
+`scheduled_feed.advisory_publication=record_comment_only_v1` capability before
+offering the batch; older Workers fail closed. Deploying the matching Worker
+and workflow is a separate operator action, not performed by this change.
+Existing report, owner, retry, direct/batch publication and background-consumer
+fences permit only the selected record and review comment, never labels,
+closure, repair, automerge, or actionable automation markers.
+
+A newly scheduled `openclaw/openclaw` PR with only the boundary label among
+these three instead gets `scheduled_stale_pr_only`. The Worker must advertise
+`scheduled_feed.stale_pr_publication=stale_pr_only_v1` before admission. The exact publisher can still only write the review;
+the ordinary background apply job can act on an unchanged, high-confidence
+`abandoned_pr` or `stalled_unproven_pr` proposal. It uses the ordinary stale
+checks and closeout comment, then closes the PR without maintainer sign-off.
+It cannot label, merge, or repair. Existing `record_comment_only` decisions
+and records never acquire this permission retroactively.
+
+Independent security labels, `P0`, `no-stale`, manual-only/human-review holds,
+generated-PR ownership, assignments, and locks still exclude this exception.
+The live workflow checks these holds before reservation or model work and
+refuses current-head trusted App security markers (including unresolved marker
+identity). The final comment writer rechecks live item holds and refuses to
+replace an existing matching security marker. Read failures are not permission.
+Scheduled advisory reports use direct publication only: the public Actions fallback
+must not upload the report, ledger or failure diagnostics. A restricted no-op can
+still recover from its file-free manifest. Ordinary recovery is unchanged; a
+restricted manual report must be complete, non-advisory and free of security
+concerns to use the public fallback. A failed direct handoff does not become a
+successful publication when the fallback is withheld.
+The review remains an ordinary read-only assessment, not a new security
+investigation or permission to resolve an existing security hold. Scheduled scans also skip open-but-locked conversations; an
 `unlocked` webhook event admits the item again.
 
 Review cadence:
@@ -1152,6 +1251,22 @@ Batch review publishers hydrate only the item tuples present in their artifacts,
 publish those records, and synchronize the selected durable review comments in
 the same job. Exact issue/PR reviews likewise synchronize their selected comments
 before completing. Neither path dispatches a second broad comment scan.
+
+After a completed OpenClaw PR review, a verified push records the new head
+for that PR without dispatching a workflow or starting another review. The
+existing quarter-hour comment-maintenance job reads a bounded page of pending
+PRs and checks their canonical reports, without querying a GitHub inventory.
+Cleanup can begin on the next scheduled pass, subject to queue and run budgets.
+Its first ordinary slot still advances. Multiple moved heads can share the
+remaining slots, including PRs already behind the cursor. Within each bounded
+page, older verified push receipts take precedence over newer pushes, regardless
+of PR number. Default manual maintenance preserves that selected order;
+explicit item requests retain their numeric normalization. Reading a page
+or exhausting the writer's time budget does not consume unexamined pushes.
+After the checkpoint, only terminal results acknowledge their matching
+pending deliveries; a newer push survives an old acknowledgement. The
+existing live apply guards remain the authority to retire a verdict or
+remove review labels.
 
 Review publication requires the exact comment ID, a trusted author, and the
 complete intended body. If the write response cannot verify those facts, a
@@ -1319,14 +1434,16 @@ repository's 15-minute schedule remains the fallback if dispatch is delayed.
 Useful commands:
 
 ```bash
-gh api 'repos/openclaw/clawsweeper/actions/runs?per_page=100' \
-  --jq '.workflow_runs[] | select(.name == "ClawSweeper") | {id,name,display_title,event,status,conclusion,created_at,head_sha,html_url}'
+gh api 'repos/openclaw/clawsweeper/actions/workflows/sweep.yml/runs?per_page=100' \
+  --jq '.workflow_runs[] | {id,name,display_title,event,status,conclusion,created_at,head_sha,html_url}'
 
 gh run view <run-id> --repo openclaw/clawsweeper --json jobs \
   --jq '[.jobs[] | select(.name == "Review exact event item") | select(.status=="in_progress")] | length'
 
 gh api repos/openclaw/clawsweeper/readme --jq '.content' | base64 --decode
 ```
+
+Select the sweep workflow by filename; its run names vary with the task.
 
 Read the remote generated README, not only the local checkout, when checking the
 live dashboard. Generated dashboard state is published from GitHub Actions and

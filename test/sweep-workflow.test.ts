@@ -32,7 +32,7 @@ import {
   withReviewRecord,
   workPlanCandidateReport,
 } from "./helpers.ts";
-import { scheduledReviewSemanticSourceRevision } from "../dist/scheduled-review-noop.js";
+import { itemSourceRevisionSha256 } from "../dist/clawsweeper-source-revision.js";
 import { MAX_MEDIA_PROOF_TIMEOUT_MS } from "../dist/media-proof-budget.js";
 import { runExactReviewDirectPublicationFromEnv } from "../dist/repair/exact-review-direct-publication.js";
 
@@ -49,6 +49,7 @@ test("review completion forwards admission holds and preserves locked and oversi
   const evaluate = new Function("steps", `return (${expression})`);
   for (const [live, locked, oversized, expected] of [
     ["maintainer_request_required", "", "", "maintainer_request_required"],
+    ["security_review_hold", "", "", "security_review_hold"],
     ["", "skipped_locked_conversation", "", "locked_conversation"],
     ["", "", "true", "oversized_pull_request"],
     ["", "", "", ""],
@@ -63,7 +64,7 @@ test("review completion forwards admission holds and preserves locked and oversi
   }
 });
 
-test("a maintainer admission skip that carries a command answers its status", () => {
+test("re-review acknowledgements distinguish admission holds, pending retries and terminal failures", () => {
   const workflow = YAML.parse(readText(".github/workflows/sweep.yml"));
   const steps = workflow.jobs["event-review-apply"].steps;
   const token = steps.find((entry: any) => entry.id === "target-write-token");
@@ -103,7 +104,7 @@ test("a maintainer admission skip that carries a command answers its status", ()
     writeFileSync(join(bin, "pnpm"), '#!/bin/sh\nprintf \'%s\\n\' "$@" > "$STATUS_LOG"\n');
     chmodSync(join(bin, "node"), 0o700);
     chmodSync(join(bin, "pnpm"), 0o700);
-    const statusFor = (reviewHold: string) => {
+    const statusFor = (reviewHold: string, failureReason = "") => {
       const log = join(root, `status-${reviewHold || "none"}`);
       execFileSync("bash", ["-c", mark.run], {
         cwd: root,
@@ -117,11 +118,11 @@ test("a maintainer admission skip that carries a command answers its status", ()
           COMMAND_STATUS_MARKER: "<!-- clawsweeper-command-status:1969:re_review:fixture -->",
           STATUS_COMMENT_ID: "",
           RUN_URL: "https://github.com/openclaw/clawsweeper/actions/runs/4242",
-          REVIEW_OUTCOME: "skipped",
+          REVIEW_OUTCOME: reviewHold ? "skipped" : "failure",
           REVIEW_SUPERSEDED: "false",
-          RESERVATION_STATUS: "",
+          RESERVATION_STATUS: reviewHold ? "" : "posted",
           RETRY_AT: "",
-          REVIEW_FAILURE_REASON: "",
+          REVIEW_FAILURE_REASON: failureReason,
           ADMISSION_REVIEW_HOLD: reviewHold,
         },
       });
@@ -138,7 +139,8 @@ test("a maintainer admission skip that carries a command answers its status", ()
     assert.match(skipped.detail, /@clawsweeper re-review/);
     assert.ok(skipped.args.includes("--refuse-terminal-state"));
     assert.ok(skipped.args.includes("--require-queue-authority-fence"));
-    assert.equal(statusFor("").state, "Failed", "other failures keep their answer");
+    assert.equal(statusFor("").state, "Waiting", "no published result or terminal reason");
+    assert.equal(statusFor("", "source_incompatible").state, "Failed");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -196,6 +198,8 @@ test("queue completion tolerates only terminal-reason deploy skew", async (t) =>
   );
   assert.equal(producers.length, 1, "audit every completion reason producer when lanes change");
   const detail = { stage: "agent_input_scan", reason_code: "deadline", retryable: false };
+  const root = mkdtempSync(tmpPrefix);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   const cases = [
     { name: "compatible Worker", replies: [200], exit: 0, fallback: false },
     { name: "old Worker", replies: [400, 200], exit: 0, fallback: true },
@@ -226,6 +230,8 @@ test("queue completion tolerates only terminal-reason deploy skew", async (t) =>
   ];
   for (const scenario of cases) {
     await t.test(scenario.name, async () => {
+      const stepOutput = join(root, scenario.name);
+      writeFileSync(stepOutput, "");
       const requests: Record<string, any>[] = [];
       let completed = false;
       const server = createServer(async (req, res) => {
@@ -257,6 +263,7 @@ test("queue completion tolerates only terminal-reason deploy skew", async (t) =>
           env: {
             ...process.env,
             SOURCE_CHECKOUT_OUTCOME: "success",
+            GITHUB_OUTPUT: stepOutput,
             QUEUE_URL: `http://127.0.0.1:${address.port}`,
             QUEUE_LEASE_ID: "synthetic-lease",
             PROTOCOL_VERSION: "2",
@@ -294,6 +301,10 @@ test("queue completion tolerates only terminal-reason deploy skew", async (t) =>
           child.once("close", resolve);
         });
         assert.equal(exit, scenario.exit, output);
+        assert.equal(
+          readFileSync(stepOutput, "utf8").trim(),
+          exit === 0 ? `superseded=${scenario.error409 === "lease_superseded"}` : "",
+        );
         assert.equal(completed, scenario.replies.includes(200));
         assert.equal(requests.length, scenario.replies.length);
         assert.deepEqual(requests[0].review_failure, detail);
@@ -372,48 +383,72 @@ test("item review commands use fixed author profiles without a global override",
   assert.deepEqual(argv, ["--codex-reasoning-effort", "medium"]);
 });
 
-test("queued publication expires only its posted review lease after successful handoff", () => {
+test("publication handoff settles only the posted lease using the terminal result", () => {
   const steps = YAML.parse(readText(".github/workflows/sweep.yml")).jobs["event-review-apply"]
     .steps;
-  const index = steps.findIndex((entry) => entry.id === "queue-exact-review-publication");
-  const expiry = steps[index + 1];
-  assert.equal(expiry.name, "Expire queued exact review lease");
-  assert.equal(expiry["continue-on-error"], true);
-  assert.equal(expiry.env.GH_TOKEN, "${{ steps.target-write-token.outputs.token }}");
-  assert.equal(expiry.env.COMMENT_ID, "${{ steps.reserve-exact-review-lease.outputs.comment_id }}");
-  assert.match(expiry.run, /node dist\/clawsweeper.js expire-review-lease/);
-  assert.match(expiry.run, /--comment-id "\$COMMENT_ID"/);
-  assert.match(expiry.if, /always\(\)/);
-  assert.match(expiry.if, /!cancelled\(\)/);
-  for (const queued of ["success", "failure"]) {
-    for (const accepted of ["true", "false"]) {
-      for (const reservation of ["posted", "held", "superseded"]) {
-        for (const queueOnly of ["true", "false"]) {
-          const expression = expiry.if
-            .replace(/^\$\{\{\s*|\s*\}\}$/g, "")
-            .replace("always()", "true")
-            .replace("cancelled()", "false")
-            .replace("steps.claim-exact-review-queue.outputs.claimed", "'true'")
-            .replace("steps.queue-exact-review-publication.outcome", JSON.stringify(queued))
-            .replace(
-              "steps.direct-exact-review-publication.outputs.accepted",
-              JSON.stringify(accepted),
-            )
-            .replace("steps.reserve-exact-review-lease.outputs.status", JSON.stringify(reservation))
-            .replace(
-              "steps.reserve-exact-review-lease.outputs.queue_only",
-              JSON.stringify(queueOnly),
-            );
-          assert.equal(
-            Function(`return (${expression});`)(),
-            queued === "success" &&
-              accepted !== "true" &&
-              reservation === "posted" &&
-              queueOnly !== "true",
-          );
-        }
-      }
-    }
+  const complete = steps.findIndex((step) => step.id === "complete-exact-review-queue");
+  const settle = steps.findIndex((step) => step.name === "Settle publication review lease");
+  assert.ok(complete >= 0 && settle > complete);
+  const step = steps[settle];
+  const evaluate = (expression, context) =>
+    Function(
+      "steps",
+      `return (${expression
+        .slice(3, -2)
+        .replace("always()", "true")
+        .replace("cancelled()", "false")
+        .replace(/steps\.([\w-]+)/g, (_, id) => `steps[${JSON.stringify(id)}]`)})`,
+    )(context);
+
+  for (const {
+    queued = "success",
+    accepted,
+    directSuperseded,
+    enqueueSuperseded,
+    completionSuperseded,
+    closed,
+    reservation = "posted",
+    queueOnly,
+    expected,
+  } of [
+    { expected: "--review-lease-owner" },
+    { completionSuperseded: "true", expected: "--release-owner" },
+    { enqueueSuperseded: "true", expected: "--release-owner" },
+    { closed: "true", expected: "--release-owner" },
+    { queued: "skipped", accepted: "true", directSuperseded: "true", expected: "--release-owner" },
+    { accepted: "true", expected: null },
+    { queued: "failure", expected: null },
+    { completionSuperseded: "true", reservation: "held", expected: null },
+    { completionSuperseded: "true", queueOnly: "true", expected: null },
+  ]) {
+    const context = {
+      "claim-exact-review-queue": { outputs: { claimed: "true" } },
+      "queue-exact-review-publication": {
+        outcome: queued,
+        outputs: { superseded: enqueueSuperseded },
+      },
+      "direct-exact-review-publication": { outputs: { accepted, superseded: directSuperseded } },
+      "complete-exact-review-queue": { outputs: { superseded: completionSuperseded } },
+      "review-exact-event-item": { outputs: { terminal_during_review: closed } },
+      "reserve-exact-review-lease": { outputs: { status: reservation, queue_only: queueOnly } },
+    };
+    const invocation = evaluate(step.if, context)
+      ? execFileSync("bash", ["-c", `node() { echo "$@"; }\n${step.run}`], {
+          encoding: "utf8",
+          env: {
+            TARGET_REPO: "a/b",
+            ITEM_NUMBER: "7",
+            COMMENT_ID: "8",
+            LEASE_OWNER: "worker",
+            RELEASE_BANNER: String(evaluate(step.env.RELEASE_BANNER, context)),
+          },
+        }).trim()
+      : null;
+    assert.equal(
+      invocation,
+      expected &&
+        `dist/clawsweeper.js expire-review-lease --repo a/b --item-number 7 --comment-id 8 ${expected} worker`,
+    );
   }
 });
 
@@ -1165,7 +1200,7 @@ test("scheduled claim-time no-op completes before target checkout with zero GitH
       created_at: "2026-08-09T19:00:00Z",
       updated_at: "2026-08-09T19:00:00Z",
     };
-    const revision = scheduledReviewSemanticSourceRevision(issue, [human]);
+    const revision = itemSourceRevisionSha256(issue, [human]);
     const comments = [
       human,
       {
@@ -1929,7 +1964,6 @@ test("exact event review publishes directly with a queue-bounded canonical fallb
   );
   const publishResult = step(publisher, "Export exact review publication result");
   const publishComplete = step(publisher, "Complete durable exact review publication");
-  const activeLeaseWaiting = step(publisher, "Mark active lease retry waiting");
   assert.equal(
     publisher.steps.some(
       (candidate) => candidate.name === "Probe GitHub pressure after publication failure",
@@ -1943,11 +1977,7 @@ test("exact event review publishes directly with a queue-bounded canonical fallb
   );
   assert.doesNotMatch(releaseTerminal.if ?? "", /publication-context.*live_terminal_noop/);
   assert.match(releaseTerminal.if ?? "", /publish-event-result.*terminal_noop/);
-  // Lease comments are selected by the owner of the App logins and lease markers.
-  assert.match(
-    releaseTerminal.run ?? "",
-    /workflow-bot-comments\.ts review-lease-comment-ids --item-number "\$ITEM_NUMBER"\)/,
-  );
+  assert.equal(releaseTerminal.run, "node dist/repair/release-terminal-review-leases.js");
   assert.match(
     releaseUnsuccessful.run ?? "",
     /workflow-bot-comments\.ts review-lease-comment-ids\s+\\\s+--item-number "\$ITEM_NUMBER" --owner "\$LEASE_OWNER"/,
@@ -2087,13 +2117,21 @@ test("exact event review publishes directly with a queue-bounded canonical fallb
     /exact-review-publication-result/,
   );
   assert.ok(publisher.steps.indexOf(publishResult) < publisher.steps.indexOf(publishComplete));
-  assert.ok(publisher.steps.indexOf(publishComplete) < publisher.steps.indexOf(activeLeaseWaiting));
-  assert.match(activeLeaseWaiting.if ?? "", /reason_code == 'review_lease_active'/);
-  assert.match(
-    activeLeaseWaiting.if ?? "",
-    /complete-exact-review-publication\.outcome == 'success'/,
+  assert.equal(
+    publisher.steps
+      .slice(publisher.steps.indexOf(publishComplete) + 1)
+      .some((candidate) => candidate.run?.includes("repair:update-command-status")),
+    false,
   );
-  assert.match(activeLeaseWaiting.run ?? "", /--state "Waiting"/);
+  const waiting = step(reviewer, "Mark requested review waiting for publication");
+  assert.ok(
+    reviewer.steps.indexOf(waiting) <
+      reviewer.steps.indexOf(step(reviewer, "Create exact review artifact bundle")),
+  );
+  assert.match(
+    step(reviewer, "Mark unsuccessful re-review").if ?? "",
+    /requested-review-waiting\.outcome == 'skipped'/,
+  );
 });
 
 // Recovery reviews do not need the command router. Other sources keep their router lifecycle.
@@ -3664,7 +3702,7 @@ test("background and scheduled maintenance advance the same immediate all-item c
   }
 });
 
-test("uncursored default comment sync preserves the same cross-repository continuation cursor", () => {
+test("uncursored default comment sync preserves urgency and cross-repository continuation", () => {
   const root = mkdtempSync(tmpPrefix);
   try {
     for (const targetRepo of ["openclaw/openclaw", "openclaw/clawhub"]) {
@@ -3675,7 +3713,7 @@ test("uncursored default comment sync preserves the same cross-repository contin
         writeFileSync(
           join(records, `${targetSlug}-${number}.md`),
           withReviewRecord(
-            `---\nnumber: ${number}\nrepository: ${targetRepo}\ntype: pull_request\nreview_status: complete\nitem_snapshot_hash: abc123\naction_taken: kept_open\n---\n`,
+            `---\nnumber: ${number}\nrepository: ${targetRepo}\ntype: pull_request\nreview_status: complete\nitem_snapshot_hash: abc123\naction_taken: kept_open\n${number === 41 ? "local_checkout_access: verified\nlocal_checkout_access_source: runner_preflight_v1\nreviewed_at: 2026-12-07T00:00:00Z\n" : ""}---\n`,
             { decision: "keep_open", closeReason: "none" },
           ),
         );
@@ -3704,6 +3742,7 @@ test("uncursored default comment sync preserves the same cross-repository contin
       "  item_numbers=",
       '  cursor_path="results/comment-sync-cursors/${target_slug}.json"',
       "  prepare_comment_sync_batch",
+      '  grep -Fxq "item_numbers=$item_numbers" "$batch_env" || exit 1',
       '  printf "%s initial=%s\\n" "$TARGET_REPO" "$cursor_path"',
       '  jq -n --arg selected "$item_numbers" \'{schema_version:1,examined_item_numbers:($selected|split(",")|map(tonumber))}\' > trace.json',
       "  printf '[]' > report.json",
@@ -3724,15 +3763,15 @@ test("uncursored default comment sync preserves the same cross-repository contin
       output,
       /^openclaw\/openclaw initial=results\/comment-sync-cursors\/openclaw-openclaw\.json$/m,
     );
-    assert.match(output, /^openclaw\/openclaw continue=false cursor=40$/m);
+    assert.match(output, /^openclaw\/openclaw continue=false cursor=39$/m);
     assert.match(
       output,
       /^openclaw\/clawhub initial=results\/comment-sync-cursors\/openclaw-clawhub\.json$/m,
     );
-    assert.match(output, /^openclaw\/clawhub continue=true cursor=40$/m);
+    assert.match(output, /^openclaw\/clawhub continue=true cursor=39$/m);
     assert.match(
       output,
-      /^openclaw\/clawhub resumed=results\/comment-sync-cursors\/openclaw-clawhub\.json initial-cursor=40 next=41$/m,
+      /^openclaw\/clawhub resumed=results\/comment-sync-cursors\/openclaw-clawhub\.json initial-cursor=39 next=40,41$/m,
     );
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -5768,6 +5807,70 @@ test("target sweep dispatches preserve disabled ClawHub guard", () => {
   );
 });
 
+test("apply continuation queues nothing when the active run list is unreadable", () => {
+  const workflow = YAML.parse(readText(".github/workflows/sweep.yml"));
+  const run = workflow.jobs["apply-existing"].steps.find(
+    (candidate: { name?: string }) => candidate.name === "Continue apply sweep",
+  ).run as string;
+  const root = mkdtempSync(`${tmpPrefix}apply-continuation-runs-`);
+  const calls = join(root, "calls");
+  try {
+    for (const runsFail of [true, false]) {
+      writeFileSync(calls, "");
+      execFileSync(
+        "bash",
+        // GitHub's default step shell: bash -e -o pipefail.
+        [
+          "-e",
+          "-o",
+          "pipefail",
+          "-c",
+          `
+pnpm() {
+  printf 'pnpm %s\\n' "$*" >> "$CONTINUATION_CALLS"
+  printf 'APPLY_CONTINUATION_BLOCKED=false\\n'
+}
+gh() {
+  printf 'gh %s\\n' "$*" >> "$CONTINUATION_CALLS"
+  case "$1" in
+    api) [ -z "\${CONTINUATION_RUNS_FAIL:-}" ] ;;
+    workflow) [ "$2" = run ] ;;
+    *) return 98 ;;
+  esac
+}
+${run}`,
+        ],
+        {
+          cwd: root,
+          encoding: "utf8",
+          env: {
+            PATH: process.env.PATH,
+            CONTINUATION_CALLS: calls,
+            WORKFLOW_REPOSITORY: "openclaw/clawsweeper",
+            WORKFLOW_RUN_ID: "123",
+            APPLY_TARGET_REPO: "openclaw/openclaw",
+            APPLY_CONTINUE: "true",
+            APPLY_AUTO_SELECTED_BATCH: "true",
+            ...(runsFail ? { CONTINUATION_RUNS_FAIL: "1" } : {}),
+          },
+        },
+      );
+      const observed = readFileSync(calls, "utf8").trim().split("\n").filter(Boolean);
+      const dispatches = observed.filter((call) => call.startsWith("gh workflow run "));
+      if (runsFail) {
+        assert.equal(observed.filter((call) => call.startsWith("gh api ")).length, 1);
+        assert.deepEqual(dispatches, [], "an unreadable run list must not queue a duplicate apply");
+        assert.equal(observed.filter((call) => call.startsWith("pnpm ")).length, 0);
+      } else {
+        assert.equal(observed.filter((call) => call.startsWith("gh api ")).length, 5);
+        assert.equal(dispatches.length, 1, "a readable, unblocked lane still continues");
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("review backstops preserve resolved apply scope and recent lane activity", () => {
   const workflow = YAML.parse(readText(".github/workflows/sweep.yml"));
   const step = workflow.jobs["apply-existing"].steps.find(
@@ -5827,6 +5930,8 @@ test("review backstops preserve resolved apply scope and recent lane activity", 
     { name: "recent hot lane", scope: "true", recent: [hot], expected: ["false"] },
     { name: "recent normal lane", scope: "true", recent: [normal], expected: ["true"] },
     { name: "both lanes recent", scope: "true", recent: [hot, normal], expected: [] },
+    // An unreadable run list cannot rule out recent runs: queue nothing.
+    { name: "unreadable run list", scope: "true", recent: [], runsFail: true, expected: [] },
   ];
   try {
     for (const scenario of cases) {
@@ -5851,7 +5956,7 @@ pnpm() {
 gh() {
   printf 'gh %s\\n' "$*" >> "$BACKSTOP_CALLS"
   case "$1" in
-    api) printf '%s' "$BACKSTOP_RECENT_RUNS" ;;
+    api) [ -z "\${BACKSTOP_RUNS_FAIL:-}" ] && printf '%s' "$BACKSTOP_RECENT_RUNS" ;;
     workflow) [ "$2" = run ] && [ "$3" = review-plan.yml ] ;;
     *) return 98 ;;
   esac
@@ -5899,6 +6004,7 @@ ${run}`,
             WORKFLOW_REPOSITORY: "openclaw/clawsweeper",
             GITHUB_RUN_ID: "123",
             BACKSTOP_RECENT_RUNS: scenario.recent.map((entry) => JSON.stringify(entry)).join("\n"),
+            ...(scenario.runsFail ? { BACKSTOP_RUNS_FAIL: "1" } : {}),
             ...(scenario.scope === undefined ? {} : { APPLY_AUTO_SELECTED_BATCH: scenario.scope }),
             APPLY_SYNC_COMMENTS_ONLY: scenario.commentsOnly ?? "false",
             APPLY_ITEM_NUMBERS: scenario.items ?? "",
@@ -6311,7 +6417,7 @@ test("every action-ledger publication authenticates the expected producer job", 
   assert.ok(commands.some((command) => command.get("--expected-producer-job") === "apply-proof"));
 });
 
-test("exact review publication enqueue passes only on a 2xx status with a queued, deduped or superseded body", () => {
+test("exact review publication enqueue passes only on a 2xx status with a queued, deduped or superseded body", (t) => {
   type WorkflowStep = { name?: string; id?: string; run?: string };
   type WorkflowJob = { steps: WorkflowStep[] };
   const workflow = YAML.parse(readText(".github/workflows/sweep.yml")) as {
@@ -6355,6 +6461,9 @@ test("exact review publication enqueue passes only on a 2xx status with a queued
     '  printf "%s" "$input" | command jq "$@"',
     "}",
   ].join("\n");
+  const root = mkdtempSync(tmpPrefix);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const output = join(root, "outputs");
   const superseded = {
     ok: true,
     deduped: true,
@@ -6375,6 +6484,7 @@ test("exact review publication enqueue passes only on a 2xx status with a queued
     ["503", "", false, "503 after the retries"],
     ["000", "", false, "no connection"],
   ] as const) {
+    writeFileSync(output, "");
     const result = spawnSync("bash", ["-c", `${fixture}\n${publicationEnqueue.run}`], {
       encoding: "utf8",
       timeout: 30_000,
@@ -6396,12 +6506,18 @@ test("exact review publication enqueue passes only on a 2xx status with a queued
         PROTOCOL_VERSION: "2",
         QUEUE_URL: "https://queue.invalid",
         CLAWSWEEPER_WEBHOOK_SECRET: "fixture-secret",
+        GITHUB_OUTPUT: output,
         MOCK_STATUS: status,
         MOCK_BODY: typeof body === "string" ? body : JSON.stringify(body),
       },
     });
     assert.equal(result.error, undefined, name);
     assert.equal(result.status === 0, passes, `${name}: ${result.stderr}`);
+    assert.equal(
+      readFileSync(output, "utf8").trim(),
+      passes ? `superseded=${name === "superseded"}` : "",
+      name,
+    );
     assert.equal(
       result.stdout.includes(
         "::notice::Exact-review publication revision 1 was superseded by revision 5; the newer publisher owns final delivery.",

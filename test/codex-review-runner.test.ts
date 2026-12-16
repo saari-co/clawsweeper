@@ -68,6 +68,7 @@ function reportedReviewFailure(error: Error) {
 }
 
 function initTrackedRepo(dir: string, trackedPath = "tracked.txt"): void {
+  writeFileSync(join(dirname(dir), "package.json"), JSON.stringify({ type: "commonjs" }));
   writeFakeScanner(join(dirname(dir), "bin"));
   execFileSync("git", ["init"], { cwd: dir, stdio: "ignore" });
   writeFileSync(join(dir, trackedPath), trackedCheckoutContent);
@@ -221,7 +222,7 @@ test("Codex failure logs distinguish provider throttling from content output fai
   );
 });
 
-test("runCodex writes credential-free usage synchronously", () => {
+test("runCodex preserves native counts in the synchronous handoff and in-process observation", () => {
   const root = mkdtempSync(tmpPrefix);
   const openclawDir = join(root, "openclaw");
   const workDir = join(root, "codex-work");
@@ -282,6 +283,7 @@ process.exit(1);
       workReason: "Maintainer review is required.",
     }),
   );
+  let observedUsage: unknown;
   try {
     const decision = runBoundedCodexForTest({
       item: item({ number: 83393 }),
@@ -296,6 +298,9 @@ process.exit(1);
       workDir,
       prompt: "Return a review decision.",
       resultFileBytes: Buffer.byteLength(process.env.CODEX_DECISION_JSON!),
+      onUsage: (observed) => {
+        observedUsage = observed;
+      },
     });
 
     const lines = readFileSync(telemetryEnv.CLAWSWEEPER_REVIEW_USAGE_PATH, "utf8")
@@ -305,6 +310,7 @@ process.exit(1);
     const record: Record<string, unknown> = JSON.parse(lines[0]!);
     assert.equal(record.outcome, "failed");
     assert.deepEqual(record.usage, usage);
+    assert.deepEqual(observedUsage, record.usage);
     assert.ok(!("model" in record));
     assert.equal(decision.decision, "keep_open");
     assert.equal(decision.summary, "Keep open for maintainer follow-up.");
@@ -765,6 +771,143 @@ process.stdout.write(JSON.stringify({ payloads: [{ text }], meta: { stopReason: 
   }
 });
 
+test("runCodex reports the OpenClaw checkout inspection reason ahead of stderr warnings", () => {
+  const root = mkdtempSync(tmpPrefix);
+  const openclawDir = join(root, "openclaw");
+  const workDir = join(root, "review-work");
+  const openclawPath = join(root, "fake-openclaw");
+  mkdirSync(openclawDir, { recursive: true });
+  initTrackedRepo(openclawDir);
+  const warning =
+    "[plugins] clawsweeper-read-receipt: OpenClaw can't verify where this plugin came from.";
+  writeFileSync(
+    openclawPath,
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+process.stderr.write(${JSON.stringify(warning)} + "\\n");
+const prompt = fs.readFileSync(process.argv[process.argv.indexOf("--message-file") + 1], "utf8");
+const relativePath = JSON.parse(prompt.match(/^Path: (.+)$/m)[1]);
+const challenged = fs.readFileSync(path.join(process.env.OPENCLAW_WORKSPACE_DIR, relativePath), "utf8").trim();
+process.stdout.write(JSON.stringify({ payloads: [{ text: challenged }], meta: { stopReason: "stop" } }));
+`,
+  );
+  chmodSync(openclawPath, 0o755);
+  const previous = {
+    PATH: process.env.PATH,
+    CLAWSWEEPER_RUNNER: process.env.CLAWSWEEPER_RUNNER,
+    CLAWSWEEPER_OPENCLAW_BIN: process.env.CLAWSWEEPER_OPENCLAW_BIN,
+    CLAWSWEEPER_OPENCLAW_MODEL: process.env.CLAWSWEEPER_OPENCLAW_MODEL,
+    CODEX_BIN: process.env.CODEX_BIN,
+  };
+  process.env.PATH = `${join(root, "bin")}${delimiter}${process.env.PATH ?? ""}`;
+  process.env.CLAWSWEEPER_RUNNER = "openclaw";
+  process.env.CLAWSWEEPER_OPENCLAW_BIN = openclawPath;
+  process.env.CLAWSWEEPER_OPENCLAW_MODEL = "openai/gpt-5";
+  process.env.CODEX_BIN = join(root, "missing-codex");
+  try {
+    assert.throws(
+      () =>
+        runBoundedCodexForTest({
+          item: item({ number: 83396 }),
+          context: { issue: {}, comments: [], timeline: [] },
+          git: { mainSha: "abc123", latestRelease: null },
+          model: "internal",
+          openclawDir,
+          reasoningEffort: "high",
+          sandboxMode: "read-only",
+          serviceTier: "",
+          timeoutMs: 10_000,
+          workDir,
+          prompt: "Return a review decision.",
+        }),
+      (error: Error) => {
+        assert.match(
+          error.message,
+          /^Read-only checkout inspection failed for #83396: OpenClaw checkout inspection did not read the exact challenged path\.\n/,
+        );
+        assert.ok(error.message.includes(warning));
+        return true;
+      },
+    );
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+for (const scenario of [
+  {
+    name: "leads with the Codex challenge mismatch",
+    sandbox: `process.stderr.write("codex progress log\\n"); process.stdout.write("wrong text\\n"); process.exit(0);`,
+    expected:
+      /^Read-only checkout inspection failed for #83395: Codex checkout inspection did not return the runner challenge\.\ncodex progress log/,
+  },
+  {
+    name: "keeps stderr for a failed Codex sandbox",
+    sandbox: `process.stderr.write("sandbox exploded\\n"); process.exit(1);`,
+    expected: /^Read-only checkout inspection failed for #83395: sandbox exploded\n?$/,
+  },
+]) {
+  test(`runCodex checkout inspection failure ${scenario.name}`, () => {
+    const root = mkdtempSync(tmpPrefix);
+    const openclawDir = join(root, "openclaw");
+    const workDir = join(root, "codex-work");
+    const binDir = join(root, "bin");
+    mkdirSync(openclawDir, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+    initTrackedRepo(openclawDir);
+    const codexPath = join(binDir, "codex");
+    writeFileSync(
+      codexPath,
+      `#!/usr/bin/env node
+if (process.argv[2] === "sandbox") {
+  ${scenario.sandbox}
+}
+process.exit(2);
+`,
+    );
+    chmodSync(codexPath, 0o755);
+    const previous = {
+      PATH: process.env.PATH,
+      CLAWSWEEPER_CODEX_REVIEW_ATTEMPTS: process.env.CLAWSWEEPER_CODEX_REVIEW_ATTEMPTS,
+    };
+    process.env.PATH = `${binDir}${delimiter}${process.env.PATH ?? ""}`;
+    process.env.CLAWSWEEPER_CODEX_REVIEW_ATTEMPTS = "1";
+    try {
+      assert.throws(
+        () =>
+          runBoundedCodexForTest({
+            item: item({ number: 83395 }),
+            context: { issue: {}, comments: [], timeline: [] },
+            git: { mainSha: "abc123", latestRelease: null },
+            model: "model-test",
+            openclawDir,
+            reasoningEffort: "high",
+            sandboxMode: "read-only",
+            serviceTier: "",
+            timeoutMs: 10_000,
+            workDir,
+            prompt: "Return a review decision.",
+          }),
+        (error: Error) => {
+          assert.match(error.message, scenario.expected);
+          return true;
+        },
+      );
+    } finally {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
 test("runCodex reviews after an attested OpenClaw checkout challenge", () => {
   const root = mkdtempSync(tmpPrefix);
   const openclawDir = join(root, "openclaw");
@@ -939,7 +1082,7 @@ ${fakeManagedDecision}
       "-C",
       openclawDir,
       "--output-schema",
-      join(process.cwd(), "schema", "clawsweeper-decision.schema.json"),
+      join(workDir, "83395.schema.json"),
       "--sandbox",
       "read-only",
       "--add-dir",
@@ -1156,11 +1299,15 @@ if (resumed && scenario === "repair-rate-limited") {
   process.stderr.write("ERROR: stream disconnected: Rate limit reached for model-test on tokens per min (TPM). Please try again in 1ms.\\n");
   process.exit(1);
 }
+const schema = JSON.parse(fs.readFileSync(args[args.indexOf("--output-schema") + 1], "utf8"));
+if (schema.properties.testingReview || !schema.properties.securityReview) throw Error("wrong issue schema");
+const valid = ${validDecision};
+const reply = JSON.stringify(Object.fromEntries(Object.entries(valid).filter(([field]) => Object.hasOwn(schema.properties, field))));
 const output = resumed
   ? scenario === "inactive-decision-invalid-twice" || scenario === "wrong-item-kind-invalid-twice" ? ${JSON.stringify(invalidDecision)}
-    : scenario === "invalid-twice" ? "not json" : ${JSON.stringify(validDecision)}
+    : scenario === "invalid-twice" ? "not json" : reply
   : scenario.startsWith("inactive-decision-") || scenario.startsWith("wrong-item-kind-") ? ${JSON.stringify(invalidDecision)}
-    : scenario === "valid-first" ? ${JSON.stringify(validDecision)} : '{"decision":"keep_open"}';
+    : scenario === "valid-first" ? reply : '{"decision":"keep_open"}';
 process.stdout.write(output + "\\n");
 `,
     );
@@ -1214,6 +1361,7 @@ process.stdout.write(output + "\\n");
       } else {
         const decision = review();
         assert.equal(decision.summary, "Repaired decision.");
+        assert.equal(decision.testingReview.proofPath, "not_applicable");
         assert.equal(decision.maintainerDecision.required, false);
         assert.equal(decision.maintainerDecision.likelyOwner.person, "");
       }
@@ -1516,9 +1664,14 @@ syncBuiltinESMExports();
           errorCode?: string | null;
           retryable?: boolean;
           diagnostic?: string;
+          stderr?: string;
           retryHint?: string;
         },
       ) => {
+        assert.ok(
+          error.stderr?.includes(denial),
+          "the worker must have captured the quoted model output",
+        );
         assert.equal(error.diagnostic, "");
         assert.equal(error.retryHint, undefined);
         const decision = reportedReviewFailure(error);

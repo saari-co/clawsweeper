@@ -730,24 +730,155 @@
         "lowValueTests": {
           "type": "array",
           "maxItems": 10,
-          "description": "Added tests that mirror the code, assert mocks or call counts, duplicate coverage, pin incidental wording or defaults, or test a helper.",
+          "description": "Assess each proposed test deletion. Every removed behavior needs its own fault and existing witness. Omit a deletion or use a null survivor when coverage is missing.",
           "items": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["file", "reason"],
+            "required": [
+              "file",
+              "lineStart",
+              "lineEnd",
+              "sourceLines",
+              "reason",
+              "behaviors",
+              "interchangeableWith"
+            ],
             "properties": {
+              "interchangeableWith": {
+                "description": "If either test can go, keep the earlier repository path, then the earlier line in that file. Propose only the later cut. Give the exact range of the equivalent case, row or assertion to keep; each behavior must cite a surviving assertion or triggering input inside that range. Give null for a one-way cut and explain what regression or required path the reverse cut would miss.",
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["file", "lineStart", "lineEnd"],
+                    "properties": {
+                      "file": { "type": "string", "minLength": 1 },
+                      "lineStart": { "type": "integer", "minimum": 1 },
+                      "lineEnd": { "type": "integer", "minimum": 1 }
+                    }
+                  },
+                  { "type": "null" }
+                ]
+              },
               "file": {
-                "type": "string"
+                "type": "string",
+                "minLength": 1,
+                "description": "Exact repository-relative path of the proposed removal."
+              },
+              "lineStart": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "First line to remove, inclusive."
+              },
+              "lineEnd": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Last line to remove, inclusive."
+              },
+              "sourceLines": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string" },
+                "description": "Copy every full line from lineStart through lineEnd at the reviewed PR head, including indentation and blank lines. Omit line endings. Omit cuts already made by the patch."
               },
               "reason": {
-                "type": "string"
+                "type": "string",
+                "minLength": 1,
+                "description": "Describe exactly which test, row or assertion is being considered."
+              },
+              "behaviors": {
+                "type": "array",
+                "minItems": 1,
+                "description": "Inventory every distinct input and observable outcome removed. One uncaught fault withholds the whole deletion.",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["behavior", "fault", "survivor"],
+                  "properties": {
+                    "behavior": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "Name the input, precondition and observable promise of this check."
+                    },
+                    "fault": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "A narrow implementation fault on this input that violates this promise while adjacent behavior works."
+                    },
+                    "survivor": {
+                      "description": "Use null when the remaining tests can pass, or the source does not establish a witness. A hypothetical replacement cannot count.",
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": ["file", "line", "assertion", "failure", "inputs"],
+                          "properties": {
+                            "file": {
+                              "type": "string",
+                              "minLength": 1,
+                              "description": "Exact repository-relative path at the reviewed head."
+                            },
+                            "line": {
+                              "type": "integer",
+                              "minimum": 1,
+                              "description": "1-based assertion line that remains after the selected removals."
+                            },
+                            "assertion": {
+                              "type": "string",
+                              "minLength": 1,
+                              "description": "Copy the entire trimmed source line that checks this outcome, including punctuation."
+                            },
+                            "failure": {
+                              "type": "string",
+                              "minLength": 1,
+                              "description": "Trace why this assertion fails for this specific fault on this input after the selected cuts."
+                            },
+                            "inputs": {
+                              "type": "array",
+                              "minItems": 1,
+                              "description": "Exact test-side ranges that supply the triggering input and run this assertion, including table rows and calls into helpers. Use the assertion line itself for a self-contained operation. Keep the ranges precise.",
+                              "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["file", "lineStart", "lineEnd", "sourceLine"],
+                                "properties": {
+                                  "file": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "description": "Path of the surviving input or invocation."
+                                  },
+                                  "lineStart": {
+                                    "type": "integer",
+                                    "minimum": 1
+                                  },
+                                  "lineEnd": {
+                                    "type": "integer",
+                                    "minimum": 1
+                                  },
+                                  "sourceLine": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "description": "Entire trimmed line at lineStart."
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  }
+                }
               }
             }
           }
         },
         "missingE2e": {
           "type": "string",
-          "description": "Missing shipped-entry-point scenario; empty when none."
+          "description": "Additional missing shipped-entry-point scenario detail for the public Tests section; empty when none. This does not replace realBehaviorProof.summary or any of its requests. Never use this field name as a reference in public prose."
         }
       }
     },
@@ -876,7 +1007,7 @@
         },
         "summary": {
           "type": "string",
-          "description": "Changed owner and behavior to exercised entry point, scenario, environment, and after-fix result or gap."
+          "description": "Self-contained public proof assessment and request: changed owner and behavior, exercised entry point, scenario, environment, and after-fix result or gap. Name the scenario in words, not another output field. Keep every distinct request, condition, named validation lane, redaction, permission override, command, and source reference even when testingReview.missingE2e is empty."
         },
         "evidenceKind": {
           "type": "string",
@@ -1034,7 +1165,7 @@
     },
     "closeComment": {
       "type": "string",
-      "description": "Close comment: opening sentence, blank line, evidence bullets (the reason, that this was a Codex review, credited discussion, paths, release, SHA, or fix time), and for thin evidence a reopen invitation naming what is missing."
+      "description": "Close comment: opening sentence, blank line, evidence bullets (the reason, that this was a Codex review, credited discussion, paths, release, SHA, or fix time), and for thin evidence a follow-up naming the missing evidence."
     },
     "workCandidate": {
       "type": "string",

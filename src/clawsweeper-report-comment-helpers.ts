@@ -1,3 +1,4 @@
+import { reviewedRequiredChecks } from "./required-check-readiness.js";
 import {
   oversizedPullRequestComment,
   parseOversizedPullRequestEvidence,
@@ -12,7 +13,6 @@ import type {
   ItemKind,
   LikelyOwner,
   MergeRiskOption,
-  NextStepAssessment,
   PublicBeforeMergeItem,
   PullRequestReviewReadiness,
   RegressionAssessment,
@@ -31,15 +31,18 @@ import {
   likelyOwnerLines,
   normalizePublicReviewText,
   priorityLabel,
+  publicConditionalProofRequest,
   publicRealBehaviorProofLine,
   publicReviewTextDiffers,
   publicReviewTextIsSame,
   reportRiskEntries,
   reviewFindingLocation,
   securityConcernDetailedLine,
+  securityConcernLocation,
   securityReviewLine,
   sentence,
   stripListMarker,
+  unprefixedFindingTitle,
 } from "./clawsweeper-review-presentation.js";
 import { validReviewLeaseIdentity } from "./review-comment-markers.js";
 import {
@@ -62,29 +65,39 @@ import {
 } from "./clawsweeper-report-context.js";
 import { parseIsoMs } from "./iso-time.js";
 import { frontMatterValue } from "./report-front-matter.js";
-import { agentsPolicyStatusLine, collapsedDetailsBlock } from "./clawsweeper-report-helpers.js";
+import {
+  agentsPolicyStatusLine,
+  collapsedDetailsBlock,
+  neutralizeOwnedSectionSpoofing,
+} from "./clawsweeper-report-helpers.js";
 import { markdownLink, repoUrlFor } from "./clawsweeper-links.js";
 import type { RepositoryProfile } from "./repository-profiles.js";
 import { formatReviewFreshnessTimestamp } from "./clawsweeper-status-presentation.js";
 import { markdownRepository } from "./clawsweeper-repository-paths.js";
 import { pullHeadShaFromReport } from "./clawsweeper-record-metadata.js";
+import { nextStepAssessments } from "./clawsweeper-next-step.js";
+
+export function beforeMergeItemNeedsAuthor(item: Pick<PublicBeforeMergeItem, "state" | "owner">) {
+  return item.state === "needs-changes" || item.owner === "author";
+}
 
 function publicBeforeMergeItems(options: {
   reviewFailed: boolean;
+  maintainerDecisionPending: boolean;
   proofPolicy: RealBehaviorProofPolicy;
   findings: readonly ReviewFinding[];
   securityReview: SecurityReview;
   risks: string;
-  nextStepAssessment: NextStepAssessment | undefined;
+  nextStepAssessment: Decision["nextStep"];
   patchQualityBlocked: boolean;
   requiredRatingSteps: readonly string[];
-}): PublicBeforeMergeItem[] {
+}) {
   const items: PublicBeforeMergeItem[] = [];
   const seen = new Map<string, PublicBeforeMergeItem>();
   const add = (
     label: string,
     detail: string,
-    identity?: { distinctKey: string },
+    identity?: { distinctKey: string; location?: string },
     state: PublicBeforeMergeItem["state"] = "needs-changes",
     owner?: PublicBeforeMergeItem["owner"],
   ) => {
@@ -93,10 +106,11 @@ function publicBeforeMergeItems(options: {
     // Typed findings pass a distinct key (title and location) so independent
     // findings that share remediation wording are all kept; free-form guidance
     // still de-duplicates on the detail text across sections.
-    const key =
-      (owner ?? "unspecified") +
-      ":" +
-      normalizePublicReviewText(identity ? `${identity.distinctKey} ${cleanDetail}` : cleanDetail);
+    const key = JSON.stringify([
+      owner,
+      identity?.location,
+      normalizePublicReviewText(identity ? `${identity.distinctKey} ${cleanDetail}` : cleanDetail),
+    ]);
     if (!cleanDetail || /^none[.!]?$/i.test(rawDetail) || isReportNoneList(cleanDetail)) return;
     const duplicate =
       seen.get(key) ??
@@ -107,11 +121,18 @@ function publicBeforeMergeItems(options: {
         : undefined);
     if (duplicate) {
       if (state === "blocked") duplicate.state = "blocked";
-      return;
+      return duplicate;
     }
-    const item = { label, detail: cleanDetail, state, ...(owner ? { owner } : {}) };
+    const item = {
+      label,
+      detail: cleanDetail,
+      state,
+      ...(identity?.location ? { location: identity.location } : {}),
+      ...(owner ? { owner } : {}),
+    };
     seen.set(key, item);
     items.push(item);
+    return item;
   };
 
   if (options.reviewFailed) {
@@ -122,8 +143,9 @@ function publicBeforeMergeItems(options: {
       "blocked",
     );
   }
+  let runtimeProof: PublicBeforeMergeItem | undefined;
   if (!options.reviewFailed && options.proofPolicy.proofBlocksMerge) {
-    add(
+    runtimeProof = add(
       options.proofPolicy.needsContributorAction
         ? "Add real behavior proof"
         : "Resolve real behavior proof assessment",
@@ -132,21 +154,25 @@ function publicBeforeMergeItems(options: {
       "blocked",
     );
   }
-  for (const finding of options.findings) {
+  // P3 findings are advice: they stay in the Findings section but never gate merge.
+  for (const finding of options.findings.filter((candidate) => candidate.priority < 3)) {
+    const title = unprefixedFindingTitle(finding.title);
     add(
-      `${finding.title.trim()} (${priorityLabel(finding.priority)})`,
-      typedBlockerDetail(finding.body, `Resolve ${finding.title.trim()} before merge.`),
+      `${title} (${priorityLabel(finding.priority)})`,
+      typedBlockerDetail(finding.body, `Resolve ${title} before merge.`),
       {
-        distinctKey: `${finding.title} ${reviewFindingLocation(finding)}`,
+        distinctKey: finding.title,
+        location: reviewFindingLocation(finding),
       },
     );
   }
   for (const concern of options.securityReview.concerns) {
     add(
-      `Resolve security concern: ${concern.title.trim()}`,
+      `Resolve security concern: ${concern.title.trim()} (${concern.severity})`,
       typedBlockerDetail(concern.body, `Resolve ${concern.title.trim()} before merge.`),
       {
-        distinctKey: `security ${concern.title}`,
+        distinctKey: `security ${concern.severity} ${concern.title}`,
+        ...(concern.file ? { location: securityConcernLocation(concern) } : {}),
       },
       "blocked",
     );
@@ -170,7 +196,12 @@ function publicBeforeMergeItems(options: {
     add("Resolve merge risk", risk, undefined, "blocked");
   }
   // The model owns next-step intent. A report without a typed next step fails closed.
-  if (options.nextStepAssessment && options.nextStepAssessment.kind !== "none") {
+  if (
+    options.nextStepAssessment &&
+    !Array.isArray(options.nextStepAssessment) &&
+    options.nextStepAssessment.kind !== "none" &&
+    options.nextStepAssessment.kind !== "author_hold"
+  ) {
     const maintainerOwned = options.nextStepAssessment.kind === "maintainer";
     add(
       maintainerOwned ? "Await maintainer action" : "Complete next step",
@@ -190,37 +221,102 @@ function publicBeforeMergeItems(options: {
       "blocked",
     );
   }
+  let upgradeProof: PublicBeforeMergeItem | undefined =
+    options.proofPolicy.assessment.dataModelCompatibility === "insufficient"
+      ? {
+          state: "blocked",
+          label: "Add data-model compatibility proof",
+          detail:
+            "The review found that existing stored data may not work after upgrade. Show that existing data still loads and works with this change.",
+        }
+      : undefined;
+  const addRatingStep = (step?: string) => {
+    if (
+      upgradeProof &&
+      (!step ||
+        [
+          upgradeProof.label,
+          upgradeProof.detail,
+          `${upgradeProof.label} ${upgradeProof.detail}`,
+        ].some(
+          (request) =>
+            publicReviewTextIsSame(step, request) ||
+            publicReviewTextIsSame(step, `${request} before merge`),
+        ))
+    ) {
+      // The concrete proof item takes the place of this contributor-owned patch follow-up.
+      upgradeProof.owner = "author";
+    } else {
+      add(
+        "Improve patch quality",
+        step ??
+          "Address the low patch-quality rating before merge; see the review scores for what is holding it back.",
+      );
+    }
+  };
   // A step that deduplicates against an existing item still counts as represented remediation.
   let ratingRemediationRepresented = false;
   for (const step of options.requiredRatingSteps) {
     const cleanStep = sentence(stripListMarker(step));
     if (!cleanStep || /^none[.!]?$/i.test(cleanStep) || isReportNoneList(cleanStep)) continue;
     ratingRemediationRepresented = true;
-    add("Improve patch quality", step);
+    addRatingStep(step);
   }
-  // A blocked patch rating must always leave a concrete follow-up, even when the
-  // rating supplied no usable next steps and no typed findings explain the block.
+  // Keep a follow-up for a low patch rating with no recorded remediation.
   if (
     options.patchQualityBlocked &&
     !ratingRemediationRepresented &&
-    options.findings.length === 0 &&
+    !options.findings.some((finding) => finding.priority < 3) &&
     options.securityReview.concerns.length === 0
   ) {
-    add(
-      "Improve patch quality",
-      "Address the low patch-quality rating before merge; see the review scores for what is holding it back.",
+    addRatingStep();
+  }
+
+  if (runtimeProof && upgradeProof && options.proofPolicy.needsContributorAction) {
+    runtimeProof.label = "Show runtime behavior and upgrade compatibility";
+    runtimeProof.detail = `Show that existing data still loads and works after upgrade. If the runtime evidence shows that too, use it for both checks. ${runtimeProof.detail}`;
+    if (upgradeProof.owner) runtimeProof.owner = upgradeProof.owner;
+    upgradeProof = undefined;
+  }
+  if (runtimeProof) {
+    runtimeProof.detail = publicConditionalProofRequest(
+      runtimeProof.detail,
+      options.maintainerDecisionPending,
     );
   }
 
-  return items;
+  // Keep list entries out of free-text matching. Only exact contributor work
+  // already represented by a finding or required rating step can cover them.
+  if (Array.isArray(options.nextStepAssessment)) {
+    const covered = new Set(
+      items.filter((item) => item.state === "needs-changes").map((item) => item.detail),
+    );
+    for (const step of options.nextStepAssessment) {
+      if (step.kind === "none" || step.kind === "author_hold") continue;
+      const detail = sentence(
+        typedBlockerDetail(
+          stripListMarker(step.text),
+          "Complete the required follow-up from this review before merge.",
+        ),
+      );
+      if (step.kind === "maintainer") {
+        items.push({
+          state: "blocked",
+          label: "Await maintainer action",
+          detail,
+          owner: "maintainer",
+        });
+      } else if (!covered.has(detail)) {
+        items.push({ state: "needs-changes", label: "Complete next step", detail });
+      }
+    }
+  }
+  return { items, upgradeProof };
 }
 
 function typedBlockerDetail(detail: string, fallback: string): string {
-  return detail.trim() &&
-    !isReportNoneList(detail) &&
-    !/^(?:none|n\/a|not applicable)[.!]?$/i.test(detail.trim())
-    ? detail
-    : fallback;
+  const text = stripListMarker(detail);
+  return !text || /^(?:none|n\/a|not applicable)[.!]?$/i.test(text) ? fallback : detail;
 }
 
 export function pullRequestReviewReadinessFromReport(markdown: string): PullRequestReviewReadiness {
@@ -232,9 +328,15 @@ export function pullRequestReviewReadinessFromReport(markdown: string): PullRequ
     const reviewStatus = frontMatterValue(markdown, "review_status");
     const decisionPending = Boolean(decision.maintainerDecision?.required);
     const rating = decision.prRating;
-    const patchQualityBlocked = rating.patchTier === "F" || rating.patchTier === "D";
-    const items = publicBeforeMergeItems({
+    const duplicateClose =
+      decision.decision === "close" && decision.closeReason === "duplicate_or_superseded";
+    const patchQualityBlocked =
+      !duplicateClose &&
+      decision.productReview.worthIt !== "no" &&
+      (rating.patchTier === "F" || rating.patchTier === "D");
+    const { items, upgradeProof } = publicBeforeMergeItems({
       reviewFailed: reviewStatus !== "complete",
+      maintainerDecisionPending: decisionPending,
       proofPolicy: reportRealBehaviorProofPolicy(markdown),
       findings: decision.reviewFindings,
       securityReview: decision.securityReview,
@@ -251,6 +353,37 @@ export function pullRequestReviewReadinessFromReport(markdown: string): PullRequ
     ) => {
       if (condition) items.push({ state: "blocked", label, detail, ...(owner ? { owner } : {}) });
     };
+    // Required results gate readiness. Only findings and explicit next steps assign work.
+    const checks = reviewedRequiredChecks(markdown);
+    block(
+      checks === null,
+      "Required checks unavailable",
+      "A maintainer needs to verify the current check results and request a fresh review.",
+      "maintainer",
+    );
+    for (const check of checks ?? []) {
+      if (check.withdrawn) {
+        block(
+          true,
+          "Passing review withdrawn",
+          "A required check failed after review. A fresh review is needed.",
+        );
+      } else {
+        const name = neutralizeOwnedSectionSpoofing(String(check.name).replace(/\s+/g, " "));
+        const result =
+          check.failed === null
+            ? "has no verified result"
+            : check.conclusion === "cancelled"
+              ? "was canceled"
+              : "did not pass";
+        block(
+          true,
+          "Required check",
+          `GitHub reports that ${name} ${result}. A maintainer needs to verify the current result and request a fresh review after the hold is resolved.`,
+          "maintainer",
+        );
+      }
+    }
     const number = frontMatterValue(markdown, "number") ?? "";
     block(
       !/^[1-9]\d*$/.test(number) ||
@@ -291,11 +424,7 @@ export function pullRequestReviewReadinessFromReport(markdown: string): PullRequ
       "maintainer",
     );
     // The model owns the stored-data judgement; the host only shows its verdict.
-    block(
-      reportRealBehaviorProofPolicy(markdown).assessment.dataModelCompatibility === "insufficient",
-      "Add data-model compatibility proof",
-      "The review found that existing stored data may not work after upgrade. Show that existing data still loads and works with this change.",
-    );
+    if (upgradeProof && product.worthIt !== "no" && !duplicateClose) items.push(upgradeProof);
     // The close path failed, not the patch. A maintainer decides between close and land.
     block(
       frontMatterValue(markdown, "action_taken") === "skipped_pr_close_coverage_proof",
@@ -303,9 +432,14 @@ export function pullRequestReviewReadinessFromReport(markdown: string): PullRequ
       "The review found that this PR may be superseded, but the close check did not confirm that the other PR covers all of its work. A maintainer must close this PR or confirm that it still has work to land.",
     );
     const correctness = decision.overallCorrectness;
+    // P3 findings are advice; an incorrect verdict or queued repair backed only by them never gates merge.
+    const advisoryOnly =
+      decision.reviewFindings.length > 0 &&
+      decision.reviewFindings.every((finding) => finding.priority === 3);
     if (
       correctness === "patch is incorrect" &&
-      !items.some((item) => item.state === "needs-changes")
+      !advisoryOnly &&
+      !items.some(beforeMergeItemNeedsAuthor)
     ) {
       items.push({
         state: "needs-changes",
@@ -326,7 +460,8 @@ export function pullRequestReviewReadinessFromReport(markdown: string): PullRequ
     }
     if (
       decision.workCandidate === "queue_fix_pr" &&
-      !items.some((item) => item.state === "needs-changes")
+      !advisoryOnly &&
+      !items.some(beforeMergeItemNeedsAuthor)
     ) {
       items.push({
         state: "needs-changes",
@@ -334,6 +469,23 @@ export function pullRequestReviewReadinessFromReport(markdown: string): PullRequ
         detail: "Apply the queued review repair and run a fresh exact-head review before merge.",
       });
     }
+    const authorHolds: PublicBeforeMergeItem[] = nextStepAssessments(decision.nextStep)
+      .filter((step) => step.kind === "author_hold")
+      .map((step) => ({
+        state: "blocked",
+        label: "Wait for the author",
+        detail: sentence(
+          stripListMarker(
+            typedBlockerDetail(
+              step.text,
+              "Complete the required follow-up from this review before merge.",
+            ),
+          ),
+        ),
+        owner: "author",
+      }));
+    // Preserve scalar checklist ordering; compound holds follow all independent work.
+    if (!Array.isArray(decision.nextStep)) items.push(...authorHolds);
     for (const entry of decision.provenance) {
       if (entry.verdict !== "overrides_without_reason") continue;
       items.push({
@@ -342,6 +494,7 @@ export function pullRequestReviewReadinessFromReport(markdown: string): PullRequ
         detail: `${entry.introducedBy}: ${entry.originalReason || "reason not recorded"}`,
       });
     }
+    if (Array.isArray(decision.nextStep)) items.push(...authorHolds);
     // A decision beside remaining work keeps the PR blocked, as before. Only a
     // decision with nothing else left is awaiting the maintainer.
     const state: PullRequestReviewReadiness["state"] = items.some(
@@ -380,7 +533,11 @@ export function pullRequestReviewReadinessFromReport(markdown: string): PullRequ
   }
 }
 
-function closeIntro(reason: CloseReason, profile: RepositoryProfile): string {
+function closeIntro(
+  reason: CloseReason,
+  profile: RepositoryProfile,
+  notWorthMerging: boolean,
+): string {
   switch (reason) {
     case "oversized_pull_request":
       return "Pull request exceeds the review size limit.";
@@ -389,7 +546,7 @@ function closeIntro(reason: CloseReason, profile: RepositoryProfile): string {
     case "mostly_implemented_on_main":
       return "Thanks for the context here. I did a careful shell check against current `main`, and the useful part of this older PR is already implemented there.";
     case "cannot_reproduce":
-      return "Thanks for the report. I gave this a fresh shell check against current `main`, and I could not reproduce it anymore.";
+      return "Thanks for the report.";
     case "clawhub":
       return `Thanks for the idea. I checked the current extension path, and this is a better fit for ${markdownLink("ClawHub.com", profile.communityUrl ?? "https://clawhub.ai/")} than OpenClaw core.`;
     case "duplicate_or_superseded":
@@ -397,15 +554,17 @@ function closeIntro(reason: CloseReason, profile: RepositoryProfile): string {
     case "low_signal_unmergeable_pr":
       return "Thanks for the contribution. I reviewed the branch, and this PR is not a good landing base for OpenClaw.";
     case "stalled_unproven_pr":
+      if (notWorthMerging)
+        return "Thanks for the contribution. The review recommends against merging this PR.";
       return "Thanks for the contribution. This PR still needs the requested real-behavior proof, and the branch has been idle since that ask.";
     case "abandoned_pr":
       return "Thanks for the contribution. This PR has been inactive for a while and still is not in a landable state.";
     case "unconfirmed_product_direction":
       return "Thanks for the contribution. ClawSweeper proposes closing this for now: the implementation may be reasonable, but passing review and proof does not establish that OpenClaw should add this product surface.";
     case "unsponsored_feature_request":
-      return "Thanks for sharing this idea. ClawSweeper is parking it in the idea archive because no maintainer has confirmed this product direction yet.";
+      return "Thanks for sharing this idea. The proposed product direction still needs maintainer sponsorship.";
     case "author_pr_budget_exceeded":
-      return "Thanks for the contribution. ClawSweeper is trimming this lowest-signal PR because the author is over the repository's open-PR budget.";
+      return "Thanks for the contribution. The author is over the repository's open-PR budget, and this is the lowest-signal PR.";
     case "stale_version_bug":
       return "Thanks for the report. This was filed against an older version, and the relevant code has changed substantially since then.";
     case "obsolete_fix_pr":
@@ -417,7 +576,7 @@ function closeIntro(reason: CloseReason, profile: RepositoryProfile): string {
     case "stale_insufficient_info":
       return "Thanks for the report. I checked current `main`, but this shell is missing enough reproduction detail to verify a current bug.";
     case "none":
-      return "Thanks for the context here. I checked this with Codex and am closing it based on the evidence below.";
+      return "Thanks for the context here. The review recommends closure based on the evidence below.";
   }
 }
 
@@ -425,36 +584,56 @@ function closeOutro(
   reason: CloseReason,
   canonicalLinks: readonly string[],
   profile: RepositoryProfile,
+  proposeDuplicateClose: boolean,
+  notWorthMerging: boolean,
+  actionTaken?: string,
 ): string {
+  const outcome =
+    actionTaken === "closed"
+      ? "This item was closed."
+      : "This review recommends closure, subject to final checks.";
   switch (reason) {
     case "implemented_on_main":
-      return "So I’m closing this as already implemented rather than keeping a duplicate issue open.";
     case "mostly_implemented_on_main":
-      return "So I’m closing this older PR as already covered on `main` rather than keeping a mostly-duplicated branch open.";
+    case "not_actionable_in_repo":
+      return outcome;
     case "clawhub":
-      return `So I’m closing this as a scope-fit item for the plugin/community path. Please upload or publish it through ${markdownLink("ClawHub.com", profile.communityUrl ?? "https://clawhub.ai/")} so it can live as an installable ClawHub package instead of a bundled OpenClaw core change.`;
+      return `${outcome} Please upload or publish it through ${markdownLink("ClawHub.com", profile.communityUrl ?? "https://clawhub.ai/")} so it can live as an installable ClawHub package instead of a bundled OpenClaw core change.`;
     case "duplicate_or_superseded":
+      if (proposeDuplicateClose) {
+        return canonicalLinks.length
+          ? `The same work is tracked in ${formatCanonicalLinks(canonicalLinks)}. ${outcome} Please continue the discussion there.`
+          : outcome;
+      }
       return canonicalLinks.length
         ? `So I’m closing this here and keeping the remaining discussion on ${formatCanonicalLinks(canonicalLinks)}.`
         : "So I’m closing this here because the remaining work is already tracked in the canonical issue.";
     case "low_signal_unmergeable_pr":
-      return "So I’m closing this PR rather than keeping an unmergeable branch open. A new narrow PR that carries only the useful part is welcome.";
+      return `${outcome} A new narrow PR that carries only the useful part is welcome.`;
     case "stalled_unproven_pr":
-      return "So I’m closing this for now to keep the review queue honest. Please reopen or open a fresh PR with real-behavior proof (a live run, logs, or a reproducible validation transcript) and it will be reviewed again.";
+      if (notWorthMerging) return outcome;
+      return `${outcome} If this PR is closed, reopen it or open a fresh PR with real-behavior proof (a live run, logs, or a reproducible validation transcript) for another review.`;
     case "abandoned_pr":
-      return "So I’m closing this as inactive for now. If you pick the work back up, push a rebased branch with green checks and reopen (or open a fresh PR) and it will be reviewed again.";
+      return `${outcome} If you pick the work back up, push a rebased branch with green checks. You can reopen a closed PR or open a fresh one for review.`;
     case "unconfirmed_product_direction":
       return "This is a proposal only until the separate default-off apply policy is enabled and all live maintainer-signal checks pass. A maintainer can sponsor the direction, request a narrower version, or apply `clawsweeper:human-review` to keep it open.";
-    case "unsponsored_feature_request":
-      return `This idea is parked, not rejected. A maintainer can reopen this issue after reconsidering it. When the idea fits an extension, ${markdownLink("ClawHub.com", profile.communityUrl ?? "https://clawhub.ai/")} remains the self-serve path.`;
+    case "unsponsored_feature_request": {
+      const archiveOutcome =
+        actionTaken === "closed"
+          ? "ClawSweeper archived this idea. A maintainer can reopen this issue to sponsor it."
+          : actionTaken === "skipped_protected_label"
+            ? "A protected label kept this issue open. A maintainer can sponsor the idea here."
+            : "ClawSweeper recommends archiving this request until a maintainer sponsors the idea.";
+      return `${archiveOutcome} When the idea fits an extension, ${markdownLink("ClawHub.com", profile.communityUrl ?? "https://clawhub.ai/")} remains the self-serve path.`;
+    }
     case "author_pr_budget_exceeded":
-      return "Closing or finishing other open PRs frees review budget. This PR can be reopened once the author is under budget, or sooner when real behavior proof is added.";
+      if (notWorthMerging)
+        return `${outcome} Finishing or closing other open PRs frees review budget.`;
+      return `${outcome} Finishing or closing other open PRs frees review budget. If this PR is closed, it can be reopened once the author is under budget or when real behavior proof is added.`;
     case "stale_version_bug":
       return "Please retest on the current release. If the problem still reproduces, add a fresh reproduction with the current version and this issue will be reopened.";
     case "obsolete_fix_pr":
       return "If the original problem still reproduces on current `main`, a fresh PR against the current code is very welcome.";
-    case "not_actionable_in_repo":
-      return "So I’m closing this as outside the OpenClaw source repository rather than keeping it open as core work.";
     default:
       return "";
   }
@@ -517,43 +696,16 @@ function duplicateCanonicalTexts(options: {
   ];
 }
 
-function duplicateCanonicalLinks(
-  options: {
-    reason: CloseReason;
-    bestSolutionLine: string;
-    evidence: Evidence[];
-    currentItem?: { repo?: string; kind?: ItemKind; number?: number } | undefined;
-  },
-  profile: RepositoryProfile,
-): string[] {
-  const seen = new Set<string>();
-  const links: string[] = [];
-  const currentItemUrl = itemPublicUrl(options.currentItem, profile);
-  for (const text of duplicateCanonicalTexts(options)) {
-    for (const link of issueOrPullReferenceUrls(text)) {
-      if (link === currentItemUrl) continue;
-      if (seen.has(link)) continue;
-      seen.add(link);
-      links.push(link);
-    }
-  }
-  return links;
+function duplicateCanonicalLinks(candidates: string[], currentItemUrl: string): string[] {
+  return [...new Set(candidates.flatMap(issueOrPullReferenceUrls))].filter(
+    (url) => url !== currentItemUrl,
+  );
 }
 
-function duplicateCanonicalPathLine(options: {
-  reason: CloseReason;
-  summaryLine: string;
-  bestSolutionLine: string;
-  evidence: Evidence[];
-}): string {
-  const candidates = duplicateCanonicalTexts(options);
+function duplicateCanonicalPathLine(candidates: string[], summaryLine: string): string {
   const canonical =
-    candidates.find(
-      (candidate) => candidate && addsIssueOrPullReference(candidate, options.summaryLine),
-    ) ??
-    candidates.find(
-      (candidate) => candidate && publicReviewTextDiffers(candidate, options.summaryLine),
-    );
+    candidates.find((candidate) => candidate && addsIssueOrPullReference(candidate, summaryLine)) ??
+    candidates.find((candidate) => candidate && publicReviewTextDiffers(candidate, summaryLine));
   return canonical ? `Canonical path: ${canonical}` : "";
 }
 
@@ -568,6 +720,7 @@ function renderCloseComment(
     reason: CloseReason;
     summary: string;
     bestSolution?: string;
+    notWorthMerging: boolean;
     reproductionAssessment?: string;
     solutionAssessment?: string;
     agentsPolicyStatus?: AgentsPolicyStatus | undefined;
@@ -580,17 +733,24 @@ function renderCloseComment(
     rootCauseCluster?: RootCauseClusterAssessment;
     reviewLine: string;
     currentItem?: { repo?: string; kind?: ItemKind; number?: number } | undefined;
+    proposeDuplicateClose?: boolean;
+    actionTaken?: string | undefined;
   },
   profile: RepositoryProfile,
 ): string {
   const evidence = options.evidence.slice(0, 6).map((entry) => closeEvidenceLine(entry, profile));
   const likelyOwners = likelyOwnerLines(options.likelyOwners ?? [], profile);
   const summaryLine = sentence(options.summary);
-  const lines = [closeIntro(options.reason, profile), "", summaryLine];
+  const lines = [closeIntro(options.reason, profile, options.notWorthMerging)];
+  const leadWithReproduction = options.reason === "cannot_reproduce";
+  if (leadWithReproduction && options.reproductionAssessment) {
+    lines.push("", sentence(options.reproductionAssessment));
+  }
+  lines.push("", summaryLine);
   if (options.fixedPullRequest?.confidence === "high") {
     lines.push(
       "",
-      `I found the merged PR that appears to have closed this: ${markdownLink(
+      `The review identified a likely fix in this merged PR: ${markdownLink(
         `#${options.fixedPullRequest.number}: ${options.fixedPullRequest.title}`,
         options.fixedPullRequest.url,
       )}.`,
@@ -607,30 +767,38 @@ function renderCloseComment(
   if (regressionAssessmentLine && !isVerifiedRegressionProvenance(options.regressionProvenance)) {
     lines.push("", regressionAssessmentLine);
   }
-  const rootCauseCluster = publicRootCauseClusterBlock(options.rootCauseCluster);
+  const cluster = options.rootCauseCluster;
+  const rootCauseCluster = publicRootCauseClusterBlock(cluster);
   if (rootCauseCluster) lines.push("", "**Root-cause cluster**", rootCauseCluster);
   const bestSolutionLine = sentence(options.bestSolution ?? "");
-  const canonicalLinks = duplicateCanonicalLinks(
-    {
-      reason: options.reason,
-      bestSolutionLine,
-      evidence: options.evidence,
-      currentItem: options.currentItem,
-    },
-    profile,
-  );
-  const canonicalPathLine = duplicateCanonicalPathLine({
-    reason: options.reason,
-    summaryLine,
-    bestSolutionLine,
-    evidence: options.evidence,
-  });
+  const canonicalRef =
+    options.reason === "duplicate_or_superseded" &&
+    cluster?.confidence === "high" &&
+    (cluster.currentItemRelationship === "duplicate" ||
+      cluster.currentItemRelationship === "superseded")
+      ? cluster.canonicalRef
+      : null;
+  const candidates = canonicalRef ? [] : duplicateCanonicalTexts({ ...options, bestSolutionLine });
+  const canonicalLinks = canonicalRef
+    ? [canonicalRef]
+    : duplicateCanonicalLinks(candidates, itemPublicUrl(options.currentItem, profile));
+  const canonicalPathLine = options.notWorthMerging
+    ? ""
+    : duplicateCanonicalPathLine(candidates, summaryLine);
   if (canonicalPathLine) lines.push("", canonicalPathLine);
   const details: string[] = [];
-  if (bestSolutionLine && publicReviewTextDiffers(bestSolutionLine, summaryLine)) {
+  if (
+    !options.notWorthMerging &&
+    bestSolutionLine &&
+    publicReviewTextDiffers(bestSolutionLine, summaryLine)
+  ) {
     details.push("Best possible solution:", "", bestSolutionLine);
   }
-  appendReviewQuestionDetails(details, options.reproductionAssessment, options.solutionAssessment);
+  appendReviewQuestionDetails(
+    details,
+    leadWithReproduction ? undefined : options.reproductionAssessment,
+    options.solutionAssessment,
+  );
   if (options.securityReview) {
     details.push("", "Security review:", "", securityReviewLine(options.securityReview));
     if (options.securityReview.concerns.length) {
@@ -644,7 +812,14 @@ function renderCloseComment(
 
   const clawhubHandoff = closeClawHubHandoffBlock(options.reason);
   if (clawhubHandoff) lines.push("", "**ClawHub handoff**", clawhubHandoff);
-  const outro = closeOutro(options.reason, canonicalLinks, profile);
+  const outro = closeOutro(
+    options.reason,
+    canonicalLinks,
+    profile,
+    options.proposeDuplicateClose === true,
+    options.notWorthMerging,
+    options.actionTaken,
+  );
   if (outro) lines.push("", outro);
   if (options.reviewLine) details.push("", options.reviewLine);
   const detailsBlock = collapsedDetailsBlock("Review details", details);
@@ -657,6 +832,7 @@ export function renderCloseCommentFromReport(
   markdown: string,
   reason: CloseReason,
   profile: RepositoryProfile,
+  options: { proposeDuplicateClose?: boolean } = {},
 ): string {
   if (reason === "oversized_pull_request") {
     const size = parseOversizedPullRequestEvidence(
@@ -673,6 +849,7 @@ export function renderCloseCommentFromReport(
         reason,
         summary: decision.summary,
         bestSolution: decision.bestSolution,
+        notWorthMerging: decision.productReview.worthIt === "no",
         reproductionAssessment: decision.reproductionAssessment,
         solutionAssessment: decision.solutionAssessment,
         agentsPolicyStatus: decision.agentsPolicyStatus,
@@ -684,6 +861,8 @@ export function renderCloseCommentFromReport(
         securityReview: decision.securityReview,
         rootCauseCluster: decision.rootCauseCluster,
         reviewLine: closeReviewLineFromReport(markdown, profile),
+        actionTaken: frontMatterValue(markdown, "action_taken"),
+        ...options,
         currentItem: {
           repo: markdownRepository(markdown),
           number: Number(frontMatterValue(markdown, "number")),
@@ -711,6 +890,7 @@ export function normalizeComment(
       reason: decision.closeReason,
       summary: decision.summary,
       bestSolution: decision.bestSolution,
+      notWorthMerging: decision.productReview.worthIt === "no",
       reproductionAssessment: decision.reproductionAssessment,
       solutionAssessment: decision.solutionAssessment,
       agentsPolicyStatus: decision.agentsPolicyStatus,
@@ -749,6 +929,10 @@ export function publicChecklistText(value: string): string {
     .trim();
 }
 
+export function publicInlineCode(value: string): string {
+  return `\`${publicChecklistText(value).replaceAll("`", "'")}\``;
+}
+
 function publicChecklistLabel(value: string): string {
   return publicChecklistText(value)
     .replace(/\\/g, "\\\\")
@@ -760,7 +944,7 @@ export function publicBeforeMergeBlock(items: readonly PublicBeforeMergeItem[]):
   return items
     .map(
       (item) =>
-        `- [ ] **${publicChecklistLabel(item.label)}** - ${publicChecklistText(item.detail)}`,
+        `- [ ] **${publicChecklistLabel(item.label)}** - ${publicChecklistText(item.detail)}${item.location ? ` ${publicInlineCode(item.location)}` : ""}`,
     )
     .join("\n");
 }
@@ -792,17 +976,19 @@ export function publicRootCauseClusterBlock(
     "Members:",
     ...memberLines,
     "",
-    "Proposal only: this assessment does not dispatch repair, suppress jobs, mutate sibling items, close, or merge anything.",
+    "These related items are listed for context. Any action on an item requires its own checks.",
   ].join("\n");
 }
 
 function publicReproducibilityLine(reproductionAssessment: string): string {
   const assessmentLine = sentence(reproductionAssessment);
   if (!assessmentLine) return "";
-  const match = assessmentLine.match(/^(yes|no|unclear|not applicable)\b/i);
+  const match = assessmentLine.match(
+    /^(yes|no|unclear|not applicable)(?:\s*[,.:;]\s*|\s+[-–—]\s+|$)/i,
+  );
   if (!match) return `Reproducibility: ${assessmentLine}`;
   const status = match[1]?.toLowerCase() ?? "";
-  const detail = sentence(assessmentLine.slice(match[0].length).replace(/^[\s,.:;-]+/, ""));
+  const detail = sentence(assessmentLine.slice(match[0].length));
   return `Reproducibility: ${status}.${detail ? ` ${detail}` : ""}`;
 }
 

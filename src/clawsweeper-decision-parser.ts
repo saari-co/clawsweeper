@@ -19,6 +19,8 @@ import {
   MERGE_RISK_LABEL_VALUES,
   MERGE_RISK_OPTION_CATEGORIES,
   MERGE_RISK_OPTION_SCHEMA_KEYS,
+  MODEL_DECISION_DEFAULTS,
+  modelReviewLabelApplies,
   OVERALL_CORRECTNESS_VALUES,
   LOW_VALUE_TEST_SCHEMA_KEYS,
   MAX_LOW_VALUE_TESTS,
@@ -62,7 +64,6 @@ import type {
   Evidence,
   FeatureShowcase,
   ImpactLabelName,
-  LabelJustification,
   LikelyOwner,
   MaturityLabelName,
   MergeRiskOption,
@@ -83,6 +84,7 @@ import type {
   RootCauseRelationship,
   SecurityConcern,
   SecurityReview,
+  LowValueTest,
   TestingReview,
 } from "./clawsweeper-types.js";
 import { normalizePrRating } from "./clawsweeper-rating.js";
@@ -97,6 +99,8 @@ import {
   neutralizeOwnedSectionSpoofing,
   sanitizeArchitectureDiagram,
 } from "./clawsweeper-report-helpers.js";
+
+const MODEL_TEST_CUT_KEYS = new Set([...LOW_VALUE_TEST_SCHEMA_KEYS, "interchangeableWith"]);
 
 export interface DecisionParserDependencies {
   neutralizeOwnedSectionSpoofing: (value: string) => string;
@@ -294,7 +298,7 @@ export function createDecisionParser({
     }
   }
 
-  function parseLabelJustification(value: unknown, path: string): LabelJustification {
+  function parseLabelJustification(value: unknown, path: string) {
     const record = requireRecord(value, path);
     rejectUnexpectedKeys(record, LABEL_JUSTIFICATION_SCHEMA_KEYS, path);
     const label = requireEnum(record.label, REVIEW_LABEL_VALUES, `${path}.label`);
@@ -303,7 +307,7 @@ export function createDecisionParser({
     return { label, reason };
   }
 
-  function requireLabelJustifications(value: unknown): LabelJustification[] {
+  function requireLabelJustifications(value: unknown) {
     if (!Array.isArray(value)) throw new Error("decision.labelJustifications must be an array");
     const justifications = value.map((entry, index) =>
       parseLabelJustification(entry, `decision.labelJustifications[${index}]`),
@@ -562,7 +566,18 @@ export function createDecisionParser({
     });
   }
 
-  function parseTestingReview(value: unknown, path: string): TestingReview {
+  function testLineRange(record: Record<string, unknown>, path: string) {
+    const lineStart = requireInteger(record.lineStart, `${path}.lineStart`);
+    const lineEnd = requireInteger(record.lineEnd, `${path}.lineEnd`);
+    if (lineStart < 1 || lineEnd < lineStart) throw new Error(`${path} has an invalid line range`);
+    return { lineStart, lineEnd };
+  }
+
+  function parseTestingReview(
+    value: unknown,
+    path: string,
+    source: "model" | "stored",
+  ): TestingReview {
     const record = requireRecord(value, path);
     rejectUnexpectedKeys(record, TESTING_REVIEW_SCHEMA_KEYS, path);
     if (!Array.isArray(record.lowValueTests)) {
@@ -570,15 +585,119 @@ export function createDecisionParser({
     }
     return {
       proofPath: requireEnum(record.proofPath, TESTING_PROOF_PATHS, `${path}.proofPath`),
-      lowValueTests: record.lowValueTests.slice(0, MAX_LOW_VALUE_TESTS).map((entry, index) => {
-        const entryPath = `${path}.lowValueTests[${index}]`;
-        const test = requireRecord(entry, entryPath);
-        rejectUnexpectedKeys(test, LOW_VALUE_TEST_SCHEMA_KEYS, entryPath);
-        return {
-          file: requireReportLine(test.file, `${entryPath}.file`),
-          reason: requireReportLine(test.reason, `${entryPath}.reason`),
-        };
-      }),
+      lowValueTests: record.lowValueTests
+        .slice(0, MAX_LOW_VALUE_TESTS)
+        .flatMap<LowValueTest>((entry, index) => {
+          const entryPath = `${path}.lowValueTests[${index}]`;
+          const test = requireRecord(entry, entryPath);
+          const cut = {
+            file: requireReportLine(test.file, `${entryPath}.file`),
+            reason: requireReportLine(test.reason, `${entryPath}.reason`),
+          };
+          if (source === "stored" && !("behaviors" in test)) {
+            rejectUnexpectedKeys(test, new Set(["file", "reason", "survivor"]), entryPath);
+            if (test.survivor === undefined) return [cut];
+            const survivorPath = `${entryPath}.survivor`;
+            const survivor = requireRecord(test.survivor, survivorPath);
+            if ("notWorthTesting" in survivor) {
+              rejectUnexpectedKeys(survivor, new Set(["notWorthTesting"]), survivorPath);
+              const notWorthTesting = requireReportLine(
+                survivor.notWorthTesting,
+                `${survivorPath}.notWorthTesting`,
+              );
+              if (!notWorthTesting)
+                throw new Error(`${survivorPath}.notWorthTesting must not be empty`);
+              return [{ ...cut, survivor: { notWorthTesting } }];
+            }
+            rejectUnexpectedKeys(survivor, new Set(["check", "regression"]), survivorPath);
+            const check = requireReportLine(survivor.check, `${survivorPath}.check`);
+            const regression = requireReportLine(survivor.regression, `${survivorPath}.regression`);
+            if (!check || !regression)
+              throw new Error(`${survivorPath} check and regression must not be empty`);
+            return [{ ...cut, survivor: { check, regression } }];
+          }
+          rejectUnexpectedKeys(
+            test,
+            source === "model" ? MODEL_TEST_CUT_KEYS : LOW_VALUE_TEST_SCHEMA_KEYS,
+            entryPath,
+          );
+          if (!cut.file || !cut.reason) throw new Error(`${entryPath} requires a file and reason`);
+          const range = testLineRange(test, entryPath);
+          const sourceLines =
+            source === "stored" && test.sourceLines === undefined
+              ? undefined
+              : requireSingleLineStringArray(test.sourceLines, `${entryPath}.sourceLines`);
+          if (!Array.isArray(test.behaviors) || !test.behaviors.length) {
+            throw new Error(`${entryPath}.behaviors must be a nonempty array`);
+          }
+          const behaviors = test.behaviors.flatMap((value, i) => {
+            const behaviorPath = `${entryPath}.behaviors[${i}]`;
+            const row = requireRecord(value, behaviorPath);
+            rejectUnexpectedKeys(row, new Set(["behavior", "fault", "survivor"]), behaviorPath);
+            const behavior = requireReportLine(row.behavior, `${behaviorPath}.behavior`);
+            const fault = requireReportLine(row.fault, `${behaviorPath}.fault`);
+            if (!behavior || !fault)
+              throw new Error(`${behaviorPath} requires a behavior and fault`);
+            if (row.survivor === null) return [];
+            const witnessPath = `${behaviorPath}.survivor`;
+            const witness = requireRecord(row.survivor, witnessPath);
+            rejectUnexpectedKeys(
+              witness,
+              new Set(["file", "line", "assertion", "failure", "inputs"]),
+              witnessPath,
+            );
+            const file = requireReportLine(witness.file, `${witnessPath}.file`);
+            const line = requireInteger(witness.line, `${witnessPath}.line`);
+            const assertion = requireSingleLineString(
+              witness.assertion,
+              `${witnessPath}.assertion`,
+            ).trim();
+            const failure = requireReportLine(witness.failure, `${witnessPath}.failure`);
+            if (!file || line < 1 || !assertion || !failure)
+              throw new Error(`${witnessPath} requires a source assertion and failure`);
+            if (!Array.isArray(witness.inputs) || !witness.inputs.length)
+              throw new Error(`${witnessPath}.inputs requires at least one surviving input`);
+            const inputs = witness.inputs.map((input, j) => {
+              const inputPath = `${witnessPath}.inputs[${j}]`;
+              const source = requireRecord(input, inputPath);
+              rejectUnexpectedKeys(
+                source,
+                new Set(["file", "lineStart", "lineEnd", "sourceLine"]),
+                inputPath,
+              );
+              const file = requireSingleLineString(source.file, `${inputPath}.file`);
+              const sourceLine = requireSingleLineString(
+                source.sourceLine,
+                `${inputPath}.sourceLine`,
+              ).trim();
+              if (!file || !sourceLine)
+                throw new Error(`${inputPath} requires an input source line`);
+              return { file, ...testLineRange(source, inputPath), sourceLine };
+            });
+            return [{ behavior, fault, survivor: { file, line, assertion, failure, inputs } }];
+          });
+          let interchangeableWith;
+          if (source === "model" && test.interchangeableWith !== null) {
+            const peerPath = `${entryPath}.interchangeableWith`;
+            const peer = requireRecord(test.interchangeableWith, peerPath);
+            rejectUnexpectedKeys(peer, new Set(["file", "lineStart", "lineEnd"]), peerPath);
+            interchangeableWith = {
+              file: requireSingleLineString(peer.file, `${peerPath}.file`),
+              ...testLineRange(peer, peerPath),
+            };
+          }
+          return behaviors.length === test.behaviors.length
+            ? [
+                {
+                  ...cut,
+                  ...range,
+                  ...(sourceLines && { sourceLines }),
+                  ...(interchangeableWith && { interchangeableWith }),
+                  behaviors,
+                },
+              ]
+            : [];
+        }),
       missingE2e: requireReportLine(record.missingE2e, `${path}.missingE2e`),
     };
   }
@@ -830,7 +949,11 @@ export function createDecisionParser({
     item: RootCauseNormalizationItem | undefined,
     source: "model" | "stored",
   ): Decision {
-    const record = requireRecord(value, "decision");
+    const input = requireRecord(value, "decision");
+    const modelKind = source === "model" ? item?.kind : undefined;
+    const record: Record<string, unknown> = modelKind
+      ? { ...input, ...MODEL_DECISION_DEFAULTS[modelKind] }
+      : input;
     rejectUnexpectedKeys(record, DECISION_SCHEMA_KEYS, "decision");
     const optional = <
       K extends
@@ -875,11 +998,19 @@ export function createDecisionParser({
     );
     const productReview = parseProductReview(record.productReview, "decision.productReview");
     const provenance = parseProvenance(record.provenance, "decision.provenance");
-    const testingReview = parseTestingReview(record.testingReview, "decision.testingReview");
+    const testingReview = parseTestingReview(
+      record.testingReview,
+      "decision.testingReview",
+      source,
+    );
     const nextStep =
       record.nextStep === undefined
         ? undefined
-        : parseNextStep(record.nextStep, "decision.nextStep");
+        : parseNextStep(
+            record.nextStep,
+            "decision.nextStep",
+            source === "stored" || modelKind === "pull_request" ? "combined" : "legacy",
+          );
     const decision: Decision = {
       ...(record.processGates === undefined
         ? {}
@@ -923,7 +1054,9 @@ export function createDecisionParser({
       maturityLabels: requireMaturityLabels(record.maturityLabels),
       mergeRiskOptions: requireMergeRiskOptions(record.mergeRiskOptions),
       reviewMetrics: requireReviewMetrics(record.reviewMetrics),
-      labelJustifications: requireLabelJustifications(record.labelJustifications),
+      labelJustifications: requireLabelJustifications(record.labelJustifications).filter(
+        (entry) => !modelKind || modelReviewLabelApplies(modelKind, entry.label),
+      ),
       itemCategory: requireEnum(record.itemCategory, ITEM_CATEGORIES, "decision.itemCategory"),
       reproductionStatus: requireEnum(
         record.reproductionStatus,
@@ -995,6 +1128,14 @@ export function createDecisionParser({
         record.overallConfidenceScore,
         "decision.overallConfidenceScore",
       ),
+      ...(record.incidentalDocsPages === undefined
+        ? {}
+        : {
+            incidentalDocsPages: requireSingleLineStringArray(
+              record.incidentalDocsPages,
+              "decision.incidentalDocsPages",
+            ),
+          }),
       ...optional("fixedRelease", requireNullableSingleLineString),
       ...optional("fixedSha", requireNullableSingleLineString),
       ...optional("fixedAt", requireNullableSingleLineString),
@@ -1008,10 +1149,15 @@ export function createDecisionParser({
       ...(nextStep === undefined
         ? {}
         : {
-            nextStep: {
-              ...nextStep,
-              text: requireReportText(nextStep.text, "decision.nextStep.text"),
-            },
+            nextStep: Array.isArray(nextStep)
+              ? nextStep.map((step, index) => ({
+                  ...step,
+                  text: requireReportText(step.text, `decision.nextStep[${index}].text`),
+                }))
+              : {
+                  ...nextStep,
+                  text: requireReportText(nextStep.text, "decision.nextStep.text"),
+                },
           }),
       workPrompt: requireReportText(record.workPrompt, "decision.workPrompt"),
       workClusterRefs: requireSingleLineStringArray(

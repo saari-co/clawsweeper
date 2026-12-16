@@ -6,12 +6,15 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { writeFakeScanner } from "./agent-input-scan-helpers.ts";
+import { mockCommandBinEnv } from "./mock-command-bin-env.ts";
 
 import { reviewPromptForTest } from "../dist/clawsweeper.js";
 import { frontMatterValue, reportWithoutReviewRecord } from "../dist/report-front-matter.js";
 import { reviewRecordFrontMatterLine } from "../dist/review-record.js";
 import { createReviewedPrActivityCursor } from "../dist/review-activity-cursor.js";
 import { reviewDecisionParser } from "../dist/clawsweeper-decision-parser.js";
+
+export { mockCommandBinEnv };
 
 export const tmpPrefix = join(tmpdir(), "clawsweeper-test-");
 export const emptyReviewedPrActivityCursor =
@@ -641,6 +644,7 @@ export function implementedCloseReport(overrides = {}) {
     reproduction_confidence: "high",
     fixed_sha: "1234567890abcdef1234567890abcdef12345678",
     fixed_at: "2026-05-01T02:00:00Z",
+    required_docs_sources: "{}",
     ...overrides,
   })}\n\n## Evidence\n\n- **main fix:** git show confirms current main has the replacement implementation and it is not in the latest release yet\n  - file: [src/clawsweeper.ts](https://github.com/openclaw/clawsweeper/blob/1234567890abcdef1234567890abcdef12345678/src/clawsweeper.ts)\n  - sha: [1234567890ab](https://github.com/openclaw/clawsweeper/commit/1234567890abcdef1234567890abcdef12345678)\n\n## Close Comment\n\nClosing this because the requested behavior is already on main.\n`;
 }
@@ -753,6 +757,7 @@ export function promotionGhMock(options: {
   body?: string;
   draft?: boolean;
   trackCommentActivity?: boolean;
+  trackLabelActivity?: boolean;
   labels?: string[];
   itemCreatedAt?: string;
   itemUpdatedAt?: string;
@@ -767,6 +772,7 @@ export function promotionGhMock(options: {
   additions?: number;
   deletions?: number;
   pullAfterCommentWrite?: Record<string, unknown>;
+  pullAfterCommentRead?: Record<string, unknown>;
   commandLogPath?: string;
   sourceFiles?: Array<string | { filename: string; status: string }>;
   issueCommentCount?: number;
@@ -877,6 +883,8 @@ export function promotionGhMock(options: {
 	const closeCommandDelayMs = ${JSON.stringify(options.closeCommandDelayMs ?? 0)};
 	const number = ${options.number};
 	const commentStatePath = join(__dirname, "..", "comment-state-" + number + ".json");
+	const closedAtPath = join(__dirname, "..", "pr-closed-at-" + number);
+	const closedAt = existsSync(closedAtPath) ? readFileSync(closedAtPath, "utf8") : null;
 	const commentReadStatePath = join(__dirname, "..", "comment-read-" + number);
 	const reviewReadStatePath = join(__dirname, "..", "review-read-" + number);
 	const reviewThreadReadStatePath = join(__dirname, "..", "review-thread-read-" + number);
@@ -911,7 +919,11 @@ export function promotionGhMock(options: {
 	  return sourceComments.map((comment, index) => index === existingIndex ? { ...comment, ...written } : comment);
 	};
 		const title = ${JSON.stringify(title)};
-		const labels = ${JSON.stringify(options.labels ?? ["status: 📣 needs proof"])};
+		const labelStatePath = join(__dirname, "..", "label-state-" + number + ".json");
+		const labelState = ${Boolean(options.trackLabelActivity)} && existsSync(labelStatePath)
+      ? JSON.parse(readFileSync(labelStatePath, "utf8")) : null;
+		const labels = labelState?.labels ?? ${JSON.stringify(options.labels ?? ["status: 📣 needs proof"])};
+    if (labelState) timeline.push(...labelState.events);
 		const itemCreatedAt = ${JSON.stringify(itemCreatedAt)};
 		const itemUpdatedAt = ${JSON.stringify(itemUpdatedAt)};
 		const changedFiles = ${options.changedFiles ?? 2};
@@ -970,6 +982,19 @@ export function promotionGhMock(options: {
 	  console.log(JSON.stringify({ total_count: openPrCount, incomplete_results: authorSearchIncomplete, items: [] }));
 	} else if (args[0] === "api" && args[1] === "graphql") {
 	  const query = args.find(arg => arg.startsWith("query=")) || "";
+	  if (query.includes("HEAD_REF_FORCE_PUSHED_EVENT")) {
+	    // Served from the same timeline fixture the REST timeline reads.
+	    const nodes = timeline
+	      .filter(event => event.event === "head_ref_force_pushed")
+	      .map(event => ({
+	        createdAt: event.createdAt ?? event.created_at,
+	        afterCommit: { oid: event.commitId ?? event.commit_id },
+	      }));
+	    console.log(JSON.stringify({ data: { repository: { pullRequest: { timelineItems: {
+	      nodes, pageInfo: { hasPreviousPage: false, startCursor: null }
+	    } } } } }));
+	    process.exit(0);
+	  }
 	  if (query.includes("nodes(ids:")) {
 	    const ids = JSON.parse(query.split("nodes(ids:")[1].split(")")[0]);
 	    console.log(JSON.stringify({ data: { nodes: ids.map(id => ({ id, lastEditedAt: null, userContentEdits: { totalCount: 0, nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } })) } }));
@@ -1044,9 +1069,9 @@ export function promotionGhMock(options: {
     html_url: "https://github.com/openclaw/openclaw/pull/" + number,
     body: ${JSON.stringify(options.body ?? "Stale PR body.")},
     created_at: itemCreatedAt,
-    updated_at: ${options.trackCommentActivity ? 'existsSync(commentStatePath) ? JSON.parse(readFileSync(commentStatePath, "utf8")).updated_at : liveUpdatedAt' : "liveUpdatedAt"},
-    closed_at: null,
-    state: "open",
+    updated_at: ${options.trackCommentActivity ? 'labelState?.events.at(-1)?.created_at ?? (existsSync(commentStatePath) ? JSON.parse(readFileSync(commentStatePath, "utf8")).updated_at : liveUpdatedAt)' : "liveUpdatedAt"},
+    closed_at: closedAt,
+    state: closedAt ? "closed" : "open",
     locked: false,
     active_lock_reason: null,
     author_association: authorAssociation,
@@ -1061,9 +1086,10 @@ export function promotionGhMock(options: {
     number,
     title,
     html_url: "https://github.com/openclaw/openclaw/pull/" + number,
-    state: "open",
+    state: closedAt ? "closed" : "open",
+    closed_at: closedAt,
     created_at: itemCreatedAt,
-    updated_at: ${options.trackCommentActivity ? 'existsSync(commentStatePath) ? JSON.parse(readFileSync(commentStatePath, "utf8")).updated_at : liveUpdatedAt' : "liveUpdatedAt"},
+    updated_at: ${options.trackCommentActivity ? 'labelState?.events.at(-1)?.created_at ?? (existsSync(commentStatePath) ? JSON.parse(readFileSync(commentStatePath, "utf8")).updated_at : liveUpdatedAt)' : "liveUpdatedAt"},
     mergeable,
     mergeable_state: mergeableState,
     changed_files: changedFiles,
@@ -1081,7 +1107,8 @@ export function promotionGhMock(options: {
     head: { sha: ${JSON.stringify(options.headSha ?? "head-sha")}, ref: ${JSON.stringify(options.headRef ?? "branch")}, repo: { id: 123, full_name: ${JSON.stringify(options.headRepository ?? "fork/openclaw")} } },
     base: { sha: "base-sha", ref: "main", repo: { full_name: "openclaw/openclaw" } },
     user: { login: authorLogin },
-    ...(existsSync(commentStatePath) ? ${JSON.stringify(options.pullAfterCommentWrite ?? {})} : {})
+    ...(existsSync(commentStatePath) ? ${JSON.stringify(options.pullAfterCommentWrite ?? {})} : {}),
+    ...(existsSync(commentReadStatePath) ? ${JSON.stringify(options.pullAfterCommentRead ?? {})} : {})
   }));
 	} else if (args[0] === "api" && /\\/actions\\/runs\\?/.test(path)) {
 	  console.log(JSON.stringify({
@@ -1096,6 +1123,7 @@ export function promotionGhMock(options: {
 	} else if (args[0] === "api" && /\\/commits\\/head-sha\\/status(?:\\?|$)/.test(path)) {
 	  console.log(JSON.stringify({
 	    state: "success",
+	    total_count: statusActivityAt ? 1 : 0,
 	    statuses: statusActivityAt ? [{ state: "success", updated_at: statusActivityAt }] : []
 	  }));
 	} else if (args[0] === "api" && /\\/commits\\/head-sha\\/check-runs(?:\\?|$)/.test(path)) {
@@ -1205,10 +1233,19 @@ export function promotionGhMock(options: {
 } else if (args[0] === "pr" && args[1] === "close" && args[2] === String(number)) {
   if (closeCommandLogPath) appendFileSync(closeCommandLogPath, args.join(" ") + "\\n");
   if (${JSON.stringify(options.closeCommandError ?? "")}) { console.error(${JSON.stringify(options.closeCommandError ?? "")}); process.exit(1); }
+  writeFileSync(closedAtPath, new Date().toISOString());
   if (closeCommandDelayMs > 0) setTimeout(() => console.log(""), closeCommandDelayMs);
   else console.log("");
 	} else if (args[0] === "issue" && args[1] === "edit") {
 	  if (itemUpdatedAtAfterLabelSyncLogPath) appendFileSync(itemUpdatedAtAfterLabelSyncLogPath, args.join(" ") + "\\n");
+    if (${Boolean(options.trackLabelActivity)}) {
+      const removed = args.flatMap((arg, index) => arg === "--remove-label" ? args[index + 1].split(",") : []);
+      const events = [...(labelState?.events ?? [])];
+      for (const label of removed.filter((label) => labels.includes(label))) {
+        events.push({ id: 800000 + events.length, event: "unlabeled", label: { name: label }, actor: { login: "clawsweeper[bot]" }, created_at: new Date().toISOString() });
+      }
+      writeFileSync(labelStatePath, JSON.stringify({ labels: labels.filter((label) => !removed.includes(label)), events }));
+    }
 	  console.log("");
 	} else if (args[0] === "label" || args[0] === "issue") {
 	  console.log("");
@@ -1455,14 +1492,31 @@ export const git = {
 };
 
 export function withMockGh(root: string, script: string, run: () => void): void {
-  const originalGhBin = process.env.GH_BIN;
-  const originalGhBinArgs = process.env.GH_BIN_ARGS;
   const binDir = join(root, "bin");
   mkdirSync(binDir, { recursive: true });
-  const ghPath = join(binDir, "gh.js");
+  const ghPath = join(binDir, "gh.cjs");
   writeFileSync(ghPath, script, { mode: 0o755 });
+  withGhCommand(mockGhBinEnv(ghPath), run);
+}
+
+export function withHangingGh(root: string, marker: string, run: () => void): void {
+  if (process.platform === "win32") {
+    withMockGh(
+      root,
+      `require("node:fs").appendFileSync(${JSON.stringify(marker)}, "attempted\\n"); setTimeout(() => {}, 10_000);`,
+      run,
+    );
+    return;
+  }
+  const shim = join(root, "hanging-gh.sh");
+  writeFileSync(shim, '#!/bin/sh\nprintf "attempted\\n" >> "$1"\nexec sleep 10\n');
+  withGhCommand({ GH_BIN: "/bin/sh", GH_BIN_ARGS: JSON.stringify([shim, marker]) }, run);
+}
+
+export function withGhCommand(override: NodeJS.ProcessEnv, run: () => void): void {
+  const originalGhBin = process.env.GH_BIN;
+  const originalGhBinArgs = process.env.GH_BIN_ARGS;
   try {
-    const override = mockGhBinEnv(ghPath);
     process.env.GH_BIN = override.GH_BIN;
     process.env.GH_BIN_ARGS = override.GH_BIN_ARGS;
     run();
@@ -1474,24 +1528,9 @@ export function withMockGh(root: string, script: string, run: () => void): void 
   }
 }
 
-export function mockCommandBinEnv(command: string, commandPath: string): NodeJS.ProcessEnv {
-  const key = command.replace(/[^A-Za-z0-9]/g, "_").toUpperCase();
-  return {
-    [`${key}_BIN`]: process.execPath,
-    [`${key}_BIN_ARGS`]: JSON.stringify([commandPath]),
-  };
-}
-
 export function mockGhBinEnv(ghPath: string, binDir?: string): NodeJS.ProcessEnv {
-  // These scripts simulate the external CLI, not ClawSweeper. A deadline can
-  // interrupt Node's profile write and poison the real workers' coverage report.
   return {
-    ...(process.platform === "win32"
-      ? mockCommandBinEnv("gh", ghPath)
-      : {
-          GH_BIN: "/usr/bin/env",
-          GH_BIN_ARGS: JSON.stringify(["-u", "NODE_V8_COVERAGE", process.execPath, ghPath]),
-        }),
+    ...mockCommandBinEnv("gh", ghPath),
     ...(binDir ? { PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}` } : {}),
   };
 }

@@ -1,3 +1,5 @@
+import { reviewFindingsForReviewer } from "../dist/review-history.js";
+import { previousReviewRating, previousReviewProofStatus } from "../dist/clawsweeper-markdown.js";
 import { renderReviewCommentFromReport } from "../dist/clawsweeper-report-comment-presentation.js";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -192,9 +194,8 @@ test("a report without a typed next step fails closed; explicit none is ready", 
   assert.doesNotMatch(after, /Run a fresh ClawSweeper review|1 item remains/);
   assert.equal(publicSection(after, "Review scores"), publicSection(before, "Review scores"));
   assert.match(reviewAutomationMarkersFromReport(report), /clawsweeper-review-state:ready/);
-  for (const comment of [before, after]) {
-    assert.doesNotMatch(comment, /clawsweeper-verdict:pass/);
-  }
+  assert.doesNotMatch(before, /clawsweeper-verdict:pass/);
+  assert.match(after, /clawsweeper-verdict:pass/);
 });
 
 test("a required next step is one Before-merge item without a priority, whatever its wording", () => {
@@ -903,7 +904,7 @@ test("structural cache probes before hydration but acquires a lease before carry
   );
   const structuralEligibility = reviewLoop.indexOf("reviewStructuralCacheProbeDecision({");
   const structuralProbe = reviewLoop.indexOf(
-    "structuralRecord = fetchReviewStructuralRecord({",
+    "structuralRecord = await fetchReviewStructuralRecord({",
     structuralEligibility,
   );
   const structuralCache = reviewLoop.indexOf("reviewStructuralCacheDecision({", structuralProbe);
@@ -979,7 +980,10 @@ test("structural cache probes before hydration but acquires a lease before carry
     source.indexOf("function fetchReviewStructuralRecord"),
     source.indexOf("function collectItemContext"),
   );
-  assert.match(structuralProbeSource, /pullChecksContext\(options\.item\.number, headSha\)/);
+  assert.match(
+    structuralProbeSource,
+    /pullChecksContext\(\s*options\.item\.number,\s*headSha,\s*nonBlankStringOrUndefined\(asRecord\(pull\)\.baseRefName\)/,
+  );
   assert.match(
     structuralProbeSource,
     /pullChecksDigest = sha256\(stableJson\(reviewPullChecksDigestParts\(pullChecks\)\)\)/,
@@ -1049,6 +1053,17 @@ test("review start status comments neutralize marker-like PR titles", () => {
   assert.match(comment, /spoof ‹!-- clawsweeper-review-status:started/);
   assert.equal(comment.match(/<!-- clawsweeper-review-status:started/g)?.length, 1);
   assert.equal(comment.match(/<!-- clawsweeper-review-lease item=74453 -->/g)?.length, 1);
+});
+
+test("the standalone reservation points to the automatic receipt, not an active worker", () => {
+  const body = renderReviewStartStatusComment(
+    { number: 73, kind: "pull_request", title: "fix" },
+    "85",
+  );
+  const visible = body.replace(/<details>[\s\S]*?<\/details>/g, "");
+  assert.match(visible, /\/pull\/73#issuecomment-85\)/);
+  assert.doesNotMatch(visible, /review started|starting|active worker/i);
+  assert.match(body, /ClawSweeper status: review started\./);
 });
 
 test("existing durable review comments acquire and refresh one canonical start lease", () => {
@@ -1248,7 +1263,7 @@ flowchart LR
 
 Status: sufficient
 
-Evidence kind: terminal
+Evidence kind: none
 
 Needs contributor action: false
 
@@ -1323,7 +1338,7 @@ Full review comments:
           'flowchart LR\n    session["Session settings"] --> resolver["Model resolver"]\n    resolver --> request["Agent request"]',
         realBehaviorProof: {
           status: "sufficient",
-          evidenceKind: "terminal",
+          evidenceKind: "none",
           needsContributorAction: false,
           summary: "A live session confirmed the override reaches the next request.",
         },
@@ -1356,10 +1371,7 @@ Full review comments:
   );
 
   // The verdict leads; the review time closes the visible comment, after the details.
-  assert.match(
-    comment,
-    /^Codex review: needs maintainer review before merge\.\n\n## What this changes\n/,
-  );
+  assert.match(comment, /^Codex review: passed\.\n\n## What this changes\n/);
   assert.doesNotMatch(comment, /^# ClawSweeper review$/m);
   const reviewedAt = comment.indexOf("_Reviewed May 22, 2026, 12:43 AM ET / 04:43 UTC._");
   assert.ok(reviewedAt > comment.lastIndexOf("</details>"), comment);
@@ -1374,7 +1386,10 @@ Full review comments:
   assert.match(comment, /## Review scores\n\n\| Measure \| Result \| What it means \|/);
   assert.match(comment, /\| \*\*Overall readiness\*\* \| .* \*\*\(5\/6\)\*\* \|/);
   assert.doesNotMatch(comment, /## Verification/);
-  assert.match(comment, /\| \*\*Proof confidence\*\* \| [^|]+ \| Sufficient \(terminal\):/);
+  assert.match(
+    comment,
+    /\| \*\*Proof confidence\*\* \| [^|]+ \| Sufficient: A live session confirmed the override reaches the next request\. \|/,
+  );
   assert.match(detailsBody(comment, "Agent review details"), /- \*\*targeted lane:\*\*/);
   assert.match(
     detailsBody(comment, "Agent review details"),
@@ -1413,11 +1428,11 @@ Full review comments:
   assert.ok(comment.indexOf("### Rating scale") < comment.indexOf("### Workflow"));
   assert.match(
     comment,
-    /<!-- clawsweeper-verdict:needs-human item=74265 sha=abc123def456abc123def456abc123def456abcd/,
+    /<!-- clawsweeper-verdict:pass item=74265 sha=abc123def456abc123def456abc123def456abcd/,
   );
 });
 
-test("ready zero-finding PR comments show verdict, product, readiness, findings and scores before details", () => {
+test("ready PR comments show the full score table and keep product context in details", () => {
   const proof =
     "A terminal transcript from a real gateway shows the Telegram reply keeps its final attachment.";
   const report = typedRendererReport(
@@ -1592,17 +1607,10 @@ Full review comments:
   });
 
   const visible = comment.slice(0, comment.indexOf("\n<details>"));
-  assert.match(visible, /^Codex review: needs maintainer review before merge\./);
+  assert.match(visible, /^Codex review: passed\./);
   assert.deepEqual(
     [...visible.matchAll(/^## (.+)$/gm)].map((match) => match[1]),
-    [
-      "What this changes",
-      "Review scores",
-      "Product",
-      "Merge readiness",
-      "Before merge",
-      "Findings",
-    ],
+    ["What this changes", "Merge readiness", "Before merge", "Review scores"],
   );
   assert.equal(comment.match(/^<details>$/gm)?.length, 1);
   assert.match(
@@ -1610,14 +1618,18 @@ Full review comments:
     /^\n<details>\n<summary><strong>Agent review details<\/strong><\/summary>/,
   );
   assert.match(
-    visible,
+    comment,
     /## Product\n\n\*\*Kind:\*\* Bug fix · \*\*Worth it:\*\* Yes · \*\*Fix scope:\*\* Complete\n\*\*User problem:\*\* Telegram users lose the last attachment of a multi-file reply\.\n\*\*Reason:\*\* Restores the documented media-group behavior with a narrow change\./,
   );
   assert.match(
     visible,
-    /## What this changes\n\nTelegram replies with several attachments now send every attachment\.\n\n\*\*Example:\*\* An agent replies in Telegram with three attachments\n- \*\*Before:\*\* Telegram shows only the first two attachments\.\n- \*\*After:\*\* Telegram shows all three attachments\.\n\n## Review scores/,
+    /## What this changes\n\nTelegram replies with several attachments now send every attachment\.\n\n\*\*Example:\*\* An agent replies in Telegram with three attachments\n- \*\*Before:\*\* Telegram shows only the first two attachments\.\n- \*\*After:\*\* Telegram shows all three attachments\.\n\n## Merge readiness/,
   );
-  assert.match(visible, /## Before merge\n\nNone\.\n\n## Findings\n\nNone\.\n/);
+  assert.equal(publicSection(comment, "Before merge"), "None.");
+  assert.doesNotMatch(comment, /## Findings/);
+  assert.equal(reviewFindingsForReviewer(comment).coverage.status, "empty");
+  assert.match(previousReviewRating(comment), /^Overall readiness: .+/);
+  assert.match(previousReviewProofStatus(comment), /^Proof confidence: .+/);
   assert.equal(comment.split(proof).length - 1, 1);
   assert.match(visible, /\| \*\*Proof confidence\*\* \| [^|]+ \| Sufficient \(terminal\): /);
 
@@ -1745,6 +1757,21 @@ Reason: The bug is narrow and source-reproducible.
   );
 });
 
+test("issue summary preserves a negated reproduction assessment", () => {
+  const assessment = "No high-confidence current-main reproduction is available.";
+  const comment = renderReviewCommentFromReport(
+    typedRendererReport(
+      reportFrontMatter({ type: "issue", number: "158373", decision: "keep_open" }),
+      {
+        summary: "Keep open pending a faithful fixture.",
+        reproductionAssessment: assessment,
+      },
+    ),
+    "none",
+  );
+  assert.ok(comment.includes(`Reproducibility: ${assessment}`), comment.split("**Next step**")[0]);
+});
+
 test("high-confidence root-cause clusters appear in keep-open review comments", () => {
   const rootCauseCluster: Decision["rootCauseCluster"] = {
     confidence: "high",
@@ -1788,7 +1815,7 @@ Review the linked candidate PR.
   assert.match(comment, /Relationship: `same_root_cause`/);
   assert.match(comment, /Canonical: https:\/\/github\.com\/openclaw\/openclaw\/pull\/75880/);
   assert.match(comment, /- `canonical`: https:\/\/github\.com\/openclaw\/openclaw\/pull\/75880/);
-  assert.match(comment, /Proposal only: this assessment does not dispatch repair/);
+  assert.match(comment, /related items are listed for context/);
 });
 
 test("low-confidence root-cause clusters stay out of public comments", () => {
@@ -1816,7 +1843,7 @@ Keep open for more evidence.
   );
 
   assert.doesNotMatch(comment, /\*\*Root-cause cluster\*\*/);
-  assert.doesNotMatch(comment, /Proposal only: this assessment/);
+  assert.doesNotMatch(comment, /related items are listed for context/);
 });
 
 test("high-confidence root-cause clusters appear in close comments", () => {
@@ -1845,6 +1872,43 @@ test("high-confidence root-cause clusters appear in close comments", () => {
   assert.match(comment, /\*\*Root-cause cluster\*\*/);
   assert.match(comment, /Relationship: `duplicate`/);
   assert.match(comment, /Canonical: https:\/\/github\.com\/openclaw\/clawsweeper\/issues\/400/);
+  assert.match(comment, /This review recommends closure, subject to final checks/);
+});
+
+test("duplicate notices send the reporter to the canonical tracker, not evidence links", () => {
+  const issues = "https://github.com/openclaw/clawsweeper/issues/";
+  const canonical = issues + 10;
+  const related = issues + 20;
+  const report = withReviewRecord(
+    reportFrontMatter({ type: "issue", repository: "openclaw/clawsweeper", number: 30 }),
+    {
+      decision: "close",
+      closeReason: "duplicate_or_superseded",
+      bestSolution: `The closed ${related} addresses a different request.`,
+      rootCauseCluster: {
+        confidence: "high",
+        currentItemRelationship: "duplicate",
+        canonicalRef: canonical,
+        summary: "The tracker covers this request.",
+        members: [
+          { ref: canonical, relationship: "canonical", reason: "Tracks the requested work." },
+        ],
+      },
+    },
+  );
+  const comment = renderReviewCommentFromReport(report, "duplicate_or_superseded");
+  const handoff = comment
+    .split("\n")
+    .find((line) => line.includes("continue the discussion there"));
+  assert.ok(handoff?.includes(canonical) && !handoff.includes(related), handoff);
+});
+
+test("a recorded close is reported as completed", () => {
+  const comment = renderReviewCommentFromReport(
+    implementedCloseReport({ action_taken: "closed" }),
+    "implemented_on_main",
+  );
+  assert.match(comment, /This item was closed\./);
 });
 
 const verifiedPredecessor = {
@@ -2078,6 +2142,31 @@ test("regression assessments retain confidence and evidence without attributing 
   }
 });
 
+test("a source-only close comment tells the reporter what I checked in plain language", () => {
+  const reason = "cannot_reproduce";
+  const report = withReviewRecord(
+    reportFrontMatter({
+      number: 123,
+      decision: "close",
+      close_reason: reason,
+      action_taken: "proposed_close",
+    }),
+    {
+      decision: "close",
+      closeReason: reason,
+      reproductionStatus: "not_reproduced",
+      reproductionAssessment: "I didn't try to reproduce it. I read the test on `main`.",
+      summary: "The test expects the run to finish.",
+    },
+  );
+  const comment = renderReviewCommentFromReport(report, reason);
+  const [visible] = comment.split("<details>");
+  assert.equal(
+    visible.trim(),
+    "Thanks for the report.\n\nI didn't try to reproduce it. I read the test on `main`.\n\nThe test expects the run to finish.",
+  );
+});
+
 test("pull request close comments emit close-required automation markers", () => {
   const comment = renderReviewCommentFromReport(
     implementedCloseReport({
@@ -2278,16 +2367,14 @@ Reason: Normal maintainer review is sufficient.
           status: "needs_attention",
           summary:
             "The workflow now asks for issue write permission, so the permission scope needs maintainer confirmation.",
-          concerns: [
-            {
-              title: "Confirm issue write scope",
-              body: "The review shard now writes comments during review, so maintainers should confirm the app permission is intended.",
-              severity: "medium",
-              confidenceScore: 0.82,
-              file: ".github/workflows/sweep.yml",
-              line: 652,
-            },
-          ],
+          concerns: [652, 701].map((line) => ({
+            title: "Confirm issue write scope",
+            body: "The review shard now writes comments during review, so maintainers should confirm the app permission is intended.",
+            severity: "medium" as const,
+            confidenceScore: 0.82,
+            file: ".github/workflows/sweep.yml",
+            line,
+          })),
         },
         evidence: [
           {
@@ -2315,9 +2402,14 @@ Reason: Normal maintainer review is sufficient.
     "none",
   );
 
-  assert.match(
-    comment,
-    /## Findings\n\n- \[medium\] Confirm issue write scope — `\.github\/workflows\/sweep\.yml:652`/,
+  const tasks = publicSection(comment, "Before merge");
+  assert.deepEqual(
+    [
+      ...tasks.matchAll(
+        /Resolve security concern: Confirm issue write scope \(medium\)\*\*.*`\.github\/workflows\/sweep\.yml:(\d+)`/g,
+      ),
+    ].map((match) => match[1]),
+    ["652", "701"],
   );
   assert.match(comment, /### Security/);
   assert.match(comment, /Needs attention:/);
@@ -2337,88 +2429,47 @@ Reason: Normal maintainer review is sufficient.
   );
 });
 
-test("pull request keep-open review comments surface Codex-style findings", () => {
-  const comment = renderReviewCommentFromReport(
-    typedRendererReport(
-      `${reportFrontMatter({
-        type: "pull_request",
-        number: "74268",
-        decision: "keep_open",
-        close_reason: "none",
-        review_status: "complete",
-        work_candidate: "queue_fix_pr",
-        pull_head_sha: "abc123def456abc123def456abc123def456abcd",
-      })}
-
-## Summary
-
-This PR needs one correctness fix before merge.
-
-## What This Changes
-
-Adds a config patch command for scripted config edits.
-
-## Best Possible Solution
-
-Reject misspelled replacement paths before writing the updated config.
-
-## Review Findings
-
-Overall correctness: patch is incorrect
-
-Overall confidence: 0.86
-
-Full review comments:
-
-- **[P1] Validate replace paths:** \`src/config/apply.ts:42-44\`
-  - body: A misspelled replace path is currently ignored, so the command can report success while leaving the intended setting unchanged.
-  - confidence: 0.9
-
-## Work Candidate
-
-Candidate: queue_fix_pr
-
-Confidence: high
-
-Priority: high
-
-Status: candidate
-
-Reason: The fix is narrow and can be made on the PR branch.
-`,
-      {
-        summary: "This PR needs one correctness fix before merge.",
-        changeSummary: "Adds a config patch command for scripted config edits.",
-        bestSolution: "Reject misspelled replacement paths before writing the updated config.",
-        overallCorrectness: "patch is incorrect",
-        overallConfidenceScore: 0.86,
-        reviewFindings: [
-          {
-            title: "Validate replace paths",
-            body: "A misspelled replace path is currently ignored, so the command can report success while leaving the intended setting unchanged.",
-            priority: 1,
-            confidenceScore: 0.9,
-            file: "src/config/apply.ts",
-            lineStart: 42,
-            lineEnd: 44,
-          },
-        ],
-        workCandidate: "queue_fix_pr",
-        workConfidence: "high",
-        workPriority: "high",
-        workReason: "The fix is narrow and can be made on the PR branch.",
+test("keep-open reports and review comments show a finding's priority once", () => {
+  const report = evidenceReport(
+    [],
+    "keep_open",
+    { kind: "none", text: "" },
+    {
+      overallCorrectness: "patch is incorrect",
+      workCandidate: "queue_fix_pr",
+      realBehaviorProof: {
+        status: "sufficient",
+        evidenceKind: "terminal",
+        needsContributorAction: false,
+        summary: "The config command was exercised directly.",
       },
-    ),
-    "none",
+      reviewFindings: [
+        {
+          title: "[P1] Validate replace paths",
+          body: "A misspelled replace path is currently ignored.",
+          priority: 1,
+          confidenceScore: 0.9,
+          file: "src/config/apply.ts",
+          lineStart: 42,
+          lineEnd: 44,
+        },
+      ],
+    },
   );
+  const comment = renderReviewCommentFromReport(report, "none");
 
+  assert.ok(report.includes("- **[P1] Validate replace paths:** `src/config/apply.ts:42-44`"));
+  assert.ok(comment.includes("- [ ] **Validate replace paths (P1)**"));
+  const visible = comment.split("<details>")[0]!;
+  assert.equal(visible.match(/Validate replace paths/g)?.length, 1);
+  assert.match(publicSection(visible, "Before merge"), /`src\/config\/apply\.ts:42-44`/);
+  assert.doesNotMatch(visible, /## Product/);
+  assert.ok(
+    visible.indexOf("## Review scores") > visible.indexOf("- [ ] **Validate replace paths"),
+  );
   assert.match(comment, /Codex review: needs changes before merge\./);
   assert.doesNotMatch(comment, /\*\*Workflow note:\*\*/);
   assert.match(comment, /### Workflow/);
-  assert.match(
-    comment,
-    /## Findings\n\n- \[P1\] Validate replace paths — `src\/config\/apply\.ts:42-44`/,
-  );
   assert.doesNotMatch(comment, /\*\*\[P[0-2]\]\*\*/);
   assert.match(comment, /Full review comments:/);
   assert.match(comment, /A misspelled replace path is currently ignored/);

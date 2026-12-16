@@ -44,7 +44,7 @@ export const INTAKE_QUESTIONS = [
   {
     name: "environment",
     instructions:
-      "Does the submission identify a product version and relevant platform/runtime? Only inspect supplied text.",
+      "Does the submission identify a product version and relevant platform/runtime? For a pull request, count a tested product commit (base, parent, or head) as the version; an unrelated hash does not count. Only inspect supplied text.",
     choices: [
       { value: "present", description: "Both version and relevant environment are supplied." },
       {
@@ -140,13 +140,14 @@ export const INTAKE_LABELS = [
   "clawsweeper:intake:needs-environment",
 ] as const;
 
-export function intakeLabels(result: IntakeResult): string[] {
+export function intakeLabels(result: IntakeResult, kind: IntakePacket["kind"]): string[] {
   const answers = result.outcome === "classified" ? parseIntakeAnswers(result.answers) : null;
   if (!answers) return [];
   const labels: string[] = [];
   if (answers.category !== "unclear") labels.push(`clawsweeper:intake:${answers.category}`);
   if (answers.category === "bug") {
-    if (answers.reproduction === "missing") labels.push("clawsweeper:intake:needs-repro");
+    if (kind === "issue" && answers.reproduction === "missing")
+      labels.push("clawsweeper:intake:needs-repro");
     if (answers.environment === "missing") labels.push("clawsweeper:intake:needs-environment");
   }
   return labels;

@@ -2,7 +2,7 @@ import { reviewBodyWithoutPreflight } from "./review-preflight-body.js";
 import { AgentInputScanError } from "./agent-input-scan.js";
 import { GitHubOperationDeadlineError } from "./clawsweeper-github-runtime.js";
 import { ghJson, ghJsonEach, ghJsonOnce } from "./clawsweeper-github-execution.js";
-import { githubCount } from "./clawsweeper-github-context.js";
+import { readCommitChecks, readRequiredChecks } from "./github-commit-checks.js";
 import { targetProfile, targetRepo } from "./repository-profiles.js";
 import { fetchIssueReviewComments } from "./clawsweeper-review-comment-state.js";
 import { isSafeGitBranchName } from "./clawsweeper-review-core.js";
@@ -22,7 +22,7 @@ import { quoteGitHubSearchTerm } from "./clawsweeper-related-context.js";
 import {
   ensurePullRequestReviewHead,
   ensureReviewTreeCommit,
-  githubReviewTreeBlobSizes,
+  githubReviewBlobSizes,
   hydratePullRequestReviewBlobs,
   hydratePullRequestReviewHistory,
   materializePullRequestReviewTree as materializeReviewTree,
@@ -64,11 +64,8 @@ import {
 } from "./clawsweeper-item-policy.js";
 import { authorPrBudget, positiveIntegerEnv } from "./policy-flags.js";
 
-const REVIEW_TREE_METADATA_JQ =
-  '{truncated, tree: (.tree | if type == "array" then map(if type == "object" then {type, sha, size} else . end) else . end)}';
-
-export function reviewTreeMetadataArgs(path: string): string[] {
-  return ["api", path, "--jq", REVIEW_TREE_METADATA_JQ];
+export function reviewBlobMetadataArgs(query: string): string[] {
+  return ["api", "graphql", "-f", `query=${query}`, "--jq", ".data.repository"];
 }
 
 function compactMappedSlice<T>(
@@ -282,6 +279,7 @@ function compactPullRequest(value: unknown): unknown {
     base: {
       ref: base.ref,
       sha: base.sha,
+      defaultBranch: asRecord(base.repo).default_branch,
     },
     additions: pull.additions,
     deletions: pull.deletions,
@@ -314,50 +312,58 @@ function compactCommitStatus(value: unknown): unknown {
   };
 }
 
-function pullChecksContext(number: number, headSha: string): unknown {
+function requiredPullChecksContext(number: number, headSha: string, branch: string) {
+  const requiredChecks = readRequiredChecks(targetRepo(), headSha, {
+    branch,
+    pullNumber: number,
+    read: (path) => {
+      const [result] = ghJsonEach<unknown>([["api", path]]);
+      return result?.ok ? result.value : null;
+    },
+    readGraphql: (query) => {
+      try {
+        return ghJson(["api", "graphql", "-f", `query=${query}`]);
+      } catch (error) {
+        // gh exits nonzero even when a field error leaves usable data on stdout.
+        const { stdout } = asRecord(error);
+        if (typeof stdout !== "string") throw error;
+        const partial = asRecord(JSON.parse(stdout));
+        if (!Array.isArray(partial.errors) || !partial.errors.length) throw error;
+        return partial;
+      }
+    },
+  });
+  requiredChecks.attempts.sort((a, b) => compareCodeUnits(stableJson(a), stableJson(b)));
+  return { headSha, requiredChecks };
+}
+
+function pullChecksContext(number: number, headSha: string, baseRef?: string): unknown {
   try {
-    // Both reads run together; the first failure in request order is reported.
-    const [checkPayload, statusPayload] = ghJsonEach<unknown>([
-      ["api", `repos/${targetRepo()}/commits/${headSha}/check-runs?per_page=100`],
-      [`api`, `repos/${targetRepo()}/commits/${headSha}/status?per_page=100`],
-    ]).map((read) => {
-      if (!read.ok) throw read.error;
-      return read.value;
+    const checks = readCommitChecks({
+      repository: targetRepo(),
+      sha: headSha,
+      // An unavailable inventory page must not discard the required results.
+      readPages: (paths) =>
+        ghJsonEach<unknown>(paths.map((path) => ["api", path])).map((read) =>
+          read.ok ? read.value : null,
+        ),
     });
-    const checkResponse = asRecord(checkPayload);
-    const statusResponse = asRecord(statusPayload);
-    const rawCheckRuns = Array.isArray(checkResponse.check_runs) ? checkResponse.check_runs : null;
-    const rawStatuses = Array.isArray(statusResponse.statuses) ? statusResponse.statuses : null;
-    const checkRunsTotal = githubCount(checkResponse.total_count);
-    const statusesTotal = githubCount(statusResponse.total_count);
-    if (!rawCheckRuns || !rawStatuses || checkRunsTotal === null || statusesTotal === null) {
-      return {
-        complete: false,
-        checkRuns: [],
-        checkRunsTruncated: true,
-        statuses: [],
-        statusesTruncated: true,
-      };
-    }
-    const checkRunsTruncated = checkRunsTotal > rawCheckRuns.length || rawCheckRuns.length > 100;
-    const statusesTruncated = statusesTotal > rawStatuses.length || rawStatuses.length > 100;
     // Order by code unit, not locale collation: these feed pullChecksDigest, and
     // localeCompare returns 0 for distinct strings, which would leave GitHub's
     // arbitrary response order in the digest.
-    const checkRuns = rawCheckRuns
-      .slice(0, 100)
+    const checkRuns = checks.checkRuns
       .map(compactCheckRun)
       .sort((left, right) => compareCodeUnits(stableJson(left), stableJson(right)));
-    const statuses = rawStatuses
-      .slice(0, 100)
+    const statuses = checks.statuses
       .map(compactCommitStatus)
       .sort((left, right) => compareCodeUnits(stableJson(left), stableJson(right)));
     return {
-      complete: !checkRunsTruncated && !statusesTruncated,
+      ...(baseRef ? requiredPullChecksContext(number, headSha, baseRef) : {}),
+      complete: checks.complete,
       checkRuns,
-      checkRunsTruncated,
+      checkRunsTruncated: !checks.complete,
       statuses,
-      statusesTruncated,
+      statusesTruncated: !checks.complete,
     };
   } catch (error) {
     console.error(
@@ -379,6 +385,7 @@ function completePullChecksContext(value: unknown): boolean {
   const checks = asRecord(value);
   return (
     checks.complete === true &&
+    (checks.requiredChecks === undefined || asRecord(checks.requiredChecks).complete === true) &&
     checks.checkRunsTruncated !== true &&
     checks.statusesTruncated !== true &&
     Array.isArray(checks.checkRuns) &&
@@ -804,18 +811,6 @@ function hydratePullRequestReviewSource(options: {
         "Could not establish complete review ancestry.",
       );
     }
-    const remoteTreeSizes = new Map<string, ReadonlyMap<string, number>>();
-    const treeSizes = (revision: string, deadlineAt: number): ReadonlyMap<string, number> => {
-      const cached = remoteTreeSizes.get(revision);
-      if (cached) return cached;
-      const sizes = githubReviewTreeBlobSizes({
-        repository: targetRepo(),
-        headSha: revision,
-        request: (path) => ghJson(reviewTreeMetadataArgs(path), { deadlineAt }),
-      });
-      remoteTreeSizes.set(revision, sizes);
-      return sizes;
-    };
     const hydrateBlobs = (revision: string) =>
       hydratePullRequestReviewBlobs({
         targetDir: options.targetDir,
@@ -823,14 +818,11 @@ function hydratePullRequestReviewSource(options: {
         headSha,
         resolveBlobSizes: (objectIds, deadlineAt) => {
           try {
-            const baseSizes = treeSizes(revision, deadlineAt);
-            const headSizes = revision === headSha ? baseSizes : treeSizes(headSha, deadlineAt);
-            return new Map(
-              objectIds.flatMap((objectId) => {
-                const bytes = headSizes.get(objectId) ?? baseSizes.get(objectId);
-                return bytes === undefined ? [] : [[objectId, bytes]];
-              }),
-            );
+            return githubReviewBlobSizes({
+              repository: targetRepo(),
+              objectIds,
+              request: (query) => ghJson(reviewBlobMetadataArgs(query), { deadlineAt }),
+            });
           } catch (error) {
             if (error instanceof GitHubOperationDeadlineError) {
               throw new AgentInputScanError("deadline");
@@ -889,22 +881,14 @@ export { authorPrBudget, ensurePullRequestReviewHead, removePullRequestReviewTre
 export function materializePullRequestReviewTree(
   options: Parameters<typeof materializeReviewTree>[0],
 ) {
-  let remoteTreeSizes: ReadonlyMap<string, number> | null = null;
   return materializeReviewTree({
     ...options,
-    resolveBlobSizes: (objectIds, timeoutMs) => {
-      remoteTreeSizes ??= githubReviewTreeBlobSizes({
+    resolveBlobSizes: (objectIds, timeoutMs) =>
+      githubReviewBlobSizes({
         repository: targetRepo(),
-        headSha: options.headSha,
-        request: (path) => ghJsonOnce(reviewTreeMetadataArgs(path), timeoutMs),
-      });
-      return new Map(
-        objectIds.flatMap((objectId) => {
-          const bytes = remoteTreeSizes!.get(objectId);
-          return bytes === undefined ? [] : [[objectId, bytes]];
-        }),
-      );
-    },
+        objectIds,
+        request: (query) => ghJsonOnce(reviewBlobMetadataArgs(query), timeoutMs),
+      }),
   });
 }
 
@@ -940,6 +924,7 @@ export {
   pairCloseKey,
   previousClawSweeperReviewDigestFromReport,
   pullChecksContext,
+  requiredPullChecksContext,
   sameAuthorCounterpartApplyReason,
   hydratePullRequestReviewSource,
   updateBulkFilerDetectedFrontMatter,

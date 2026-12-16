@@ -1,9 +1,77 @@
 import { createHmac, randomUUID } from "node:crypto";
 import {
+  censusDiagnostic,
+  censusFailureCategory,
+  type CensusDiagnostic,
+  type CensusPhase,
+} from "../coverage-census-diagnostics.js";
+
+export interface CensusProgressDiagnostic extends CensusDiagnostic {
+  queries: number;
+  accepted: number;
+  failed: number;
+  readFault?: CensusReadFault;
+}
+type CensusReadFault = "timeout" | "rate_limited" | "http_5xx" | "http_4xx" | "graphql" | "unknown";
+// A closed label for a failed GitHub read. The message itself can name private
+// repositories or cursors, so it is matched here and never logged.
+function censusReadFault(error: unknown): CensusReadFault {
+  let text = "";
+  try {
+    const message =
+      error !== null && typeof error === "object"
+        ? Object.getOwnPropertyDescriptor(error, "message")
+        : undefined;
+    if (message && "value" in message && typeof message.value === "string") text = message.value;
+  } catch {
+    // Observability must not replace the original read failure.
+  }
+  if (/ETIMEDOUT|timed out|with signal SIG(TERM|KILL)/.test(text)) return "timeout";
+  if (/rate limit/i.test(text)) return "rate_limited";
+  const status = /HTTP (\d)\d\d/.exec(text)?.[1];
+  if (status === "5") return "http_5xx";
+  if (status === "4") return "http_4xx";
+  if (/^GraphQL:/m.test(text)) return "graphql";
+  return "unknown";
+}
+// Diagnostics are observational metadata, never a change to a caller-owned throw.
+const failureDiagnostics = new WeakMap<object, CensusDiagnostic>();
+function failureKey(error: unknown): object | null {
+  return error !== null && (typeof error === "object" || typeof error === "function")
+    ? error
+    : null;
+}
+function failureDiagnostic(error: unknown): CensusDiagnostic | null {
+  const key = failureKey(error);
+  return key ? (failureDiagnostics.get(key) ?? null) : null;
+}
+function associateDiagnostic(error: unknown, diagnostic: CensusDiagnostic | null): void {
+  const key = failureKey(error);
+  if (key && diagnostic) failureDiagnostics.set(key, diagnostic);
+}
+export function censusOperationalFailure(error: unknown): string {
+  const diagnostic = failureDiagnostic(error);
+  return diagnostic
+    ? `census_failed phase=${diagnostic.phase} category=${diagnostic.category}`
+    : "census_failed category=unclassified";
+}
+function diagnosticError(diagnostic: CensusDiagnostic, cause: unknown): Error {
+  const error = new Error(
+    `census_failed phase=${diagnostic.phase} category=${diagnostic.category}`,
+    {
+      cause,
+    },
+  );
+  associateDiagnostic(error, diagnostic);
+  return error;
+}
+import {
   CENSUS,
   censusBytes,
   censusCursor,
   censusRecord,
+  censusObservationWindow,
+  type CensusObservationWindow,
   censusSignatureInput,
   censusToken,
   type CensusPage,
@@ -93,28 +161,112 @@ export function censusQueryPages(
       next: sourcePageInfo.hasNextPage ? sourcePageInfo.endCursor : null,
       hasNext: sourcePageInfo.hasNextPage,
       sourcePageInfo,
-      observedAt,
+      observedAt: w.observationWindow ? null : observedAt,
     };
   });
 }
-export async function runReviewCoverageCensus(options: {
+export type PreparedCensusObservation = {
+  attempt: string;
+  observationWindow: CensusObservationWindow;
+};
+// MUST precede the source count read. A 404 alone negotiates safe legacy fallback;
+// an advertised/prepared window is never silently downgraded after an error.
+export async function prepareCensusObservation(
+  options: Parameters<typeof censusHttpControl>[0],
+): Promise<PreparedCensusObservation | null> {
+  let unsupported = false;
+  const request = options.fetchImpl ?? fetch;
+  const control = censusHttpControl({
+    ...options,
+    fetchImpl: async (url, init) => {
+      const response = await request(url, init);
+      unsupported = response.status === 404;
+      return response;
+    },
+  });
+  const attempt = randomUUID();
+  try {
+    const result = await control("/internal/review-coverage/census/prepare", {
+      version: CENSUS.version,
+      attempt,
+    });
+    if (result.clock !== "server-query-window-v1")
+      throw new Error("invalid census observation clock");
+    return { attempt, observationWindow: censusObservationWindow(result.observationWindow) };
+  } catch (error) {
+    if (unsupported) return null;
+    throw error;
+  }
+}
+export async function runReviewCoverageCensus(
+  options: Parameters<typeof collectReviewCoverageCensus>[0],
+) {
+  const attempt = options.observation?.attempt ?? options.attempt ?? randomUUID();
+  try {
+    return await collectReviewCoverageCensus({ ...options, attempt });
+  } finally {
+    // A finished attempt hands its lease back so the next scheduled run can start
+    // at once instead of failing with a lease conflict for five minutes.
+    await options
+      .control("/internal/review-coverage/census/release", { version: CENSUS.version, attempt })
+      .catch(() => undefined);
+  }
+}
+async function collectReviewCoverageCensus(options: {
   repositories: CensusRepository[];
   control: (path: string, body: Record<string, unknown>) => Promise<Record<string, unknown>>;
   query: (query: string) => unknown | Promise<unknown>;
   now?: () => number;
   attempt?: string;
+  observation?: PreparedCensusObservation | null;
+  onDiagnostic?: (diagnostic: CensusProgressDiagnostic) => void;
 }) {
-  const attempt = options.attempt ?? randomUUID(),
+  const attempt = options.observation?.attempt ?? options.attempt ?? randomUUID(),
     now = options.now ?? Date.now;
-  const call = (suffix: string, body: Record<string, unknown>) =>
-    options.control("/internal/review-coverage/census/" + suffix, {
-      version: CENSUS.version,
-      attempt,
-      ...body,
-    });
+  let queries = 0,
+    accepted = 0,
+    failed = 0;
+  const report = (diagnostic: CensusDiagnostic, readFault?: CensusReadFault) => {
+    try {
+      options.onDiagnostic?.({
+        ...diagnostic,
+        queries,
+        accepted,
+        failed,
+        ...(readFault ? { readFault } : {}),
+      });
+    } catch {
+      // Observability must not alter collection or replace its original failure.
+    }
+  };
+  const call = async (suffix: Exclude<CensusPhase, "query">, body: Record<string, unknown>) => {
+    try {
+      return await options.control("/internal/review-coverage/census/" + suffix, {
+        version: CENSUS.version,
+        attempt,
+        ...body,
+      });
+    } catch (error) {
+      const observed = failureDiagnostic(error);
+      const diagnostic =
+        observed?.phase === suffix
+          ? observed
+          : { phase: suffix, category: censusFailureCategory(error) };
+      associateDiagnostic(error, diagnostic);
+      report(diagnostic);
+      // Observing a control failure must not change its exception identity.
+      throw error;
+    }
+  };
   const started = await call("start", {
-    repositories: options.repositories,
-    observedAt: new Date(now()).toISOString(),
+    repositories: options.observation
+      ? options.repositories.map((repository) => ({
+          ...repository,
+          countsAt: options.observation!.observationWindow.startedAt,
+        }))
+      : options.repositories,
+    observedAt: options.observation?.observationWindow.startedAt ?? new Date(now()).toISOString(),
+    ...(options.observation ? { observationWindow: options.observation.observationWindow } : {}),
   });
   if (started.capacityBlocked === true || started.metadataAccepted === false) {
     return {
@@ -130,9 +282,6 @@ export async function runReviewCoverageCensus(options: {
   }
   const counts = new Map<string, number>(),
     trace: { repo: string; kind: string; cursor: string | null; pass: number }[] = [];
-  let queries = 0,
-    accepted = 0,
-    failed = 0;
   let controlSteps = 0;
   while (queries < CENSUS.queries && controlSteps++ < CENSUS.controlSteps) {
     const excluded = [...counts]
@@ -154,13 +303,34 @@ export async function runReviewCoverageCensus(options: {
     }
     queries++;
     let pages: CensusPage[];
+    let reading = true;
     try {
       const value = await options.query(censusQuery(work));
+      reading = false;
       if (censusBytes(value) > CENSUS.wireBytes) throw new Error("census query byte bound");
       pages = censusQueryPages(value, work, new Date(now()).toISOString());
-    } catch {
+    } catch (error) {
+      const diagnostic: CensusDiagnostic = {
+        phase: "query",
+        category: reading
+          ? error instanceof SyntaxError
+            ? "json"
+            : "read_failed"
+          : error instanceof Error && error.message === "census GraphQL errors"
+            ? "graphql"
+            : "schema",
+      };
+      report(
+        diagnostic,
+        diagnostic.category === "read_failed" ? censusReadFault(error) : undefined,
+      );
       failed++;
-      await call("fail", { work });
+      try {
+        await call("fail", { work });
+      } catch {
+        // A reporting rejection must not replace the original read failure.
+        throw diagnosticError(diagnostic, error);
+      }
       continue;
     }
     const requestId = randomUUID(),
@@ -207,39 +377,61 @@ export function censusHttpControl(options: {
     throw new Error("census control configuration missing");
   const request = options.fetchImpl ?? fetch;
   return async (path: string, value: Record<string, unknown>) => {
-    const body = JSON.stringify(value);
-    if (censusBytes(value) > CENSUS.wireBytes) throw new Error("census control byte bound");
-    const signature =
-      "sha256=" +
-      createHmac("sha256", options.secret).update(censusSignatureInput(path, body)).digest("hex");
-    const response = await request(base + path, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-clawsweeper-exact-review-signature": signature,
-      },
-      body,
-      signal: AbortSignal.timeout(20_000),
+    const expected = censusDiagnostic({
+      phase: path.endsWith("/prepare") ? "start" : path.split("/").at(-1),
+      category: "unclassified",
     });
-    const reader = response.body?.getReader();
-    if (!reader) throw new Error("census control response missing");
-    const decoder = new TextDecoder();
-    let bytes = 0,
-      text = "";
-    for (;;) {
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      bytes += chunk.value.byteLength;
-      if (bytes > CENSUS.wireBytes) {
-        await reader.cancel();
-        throw new Error("census control response bound");
+    try {
+      const body = JSON.stringify(value);
+      if (censusBytes(value) > CENSUS.wireBytes) throw new Error("census control byte bound");
+      const signature =
+        "sha256=" +
+        createHmac("sha256", options.secret).update(censusSignatureInput(path, body)).digest("hex");
+      const response = await request(base + path, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-clawsweeper-exact-review-signature": signature,
+        },
+        body,
+        signal: AbortSignal.timeout(20_000),
+      });
+      const reader = response.body?.getReader();
+      if (!reader) throw new Error("census control response missing");
+      const decoder = new TextDecoder();
+      let bytes = 0,
+        text = "";
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        bytes += chunk.value.byteLength;
+        if (bytes > CENSUS.wireBytes) {
+          await reader.cancel();
+          throw new Error("census control response bound");
+        }
+        text += decoder.decode(chunk.value, { stream: true });
       }
-      text += decoder.decode(chunk.value, { stream: true });
+      text += decoder.decode();
+      let decoded: unknown;
+      try {
+        decoded = JSON.parse(text);
+      } catch (error) {
+        associateDiagnostic(error, expected ? { ...expected, category: "json" } : null);
+        throw error;
+      }
+      const result = censusRecord(decoded);
+      if (!response.ok || result.ok !== true) {
+        const received = censusDiagnostic(result.diagnostic);
+        const diagnostic = received?.phase === expected?.phase ? received : expected;
+        const error = new Error(String(result.error ?? "census control failed"));
+        associateDiagnostic(error, diagnostic);
+        throw error;
+      }
+      return result;
+    } catch (error) {
+      const observed = failureDiagnostic(error);
+      associateDiagnostic(error, observed?.phase === expected?.phase ? observed : expected);
+      throw error;
     }
-    text += decoder.decode();
-    const result = censusRecord(JSON.parse(text));
-    if (!response.ok || result.ok !== true)
-      throw new Error(String(result.error ?? "census control failed"));
-    return result;
   };
 }

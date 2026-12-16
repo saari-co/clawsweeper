@@ -15,12 +15,16 @@ import type { SchedulerDueCandidate } from "./scheduler-policy.js";
 
 /** Shared ClawSweeper domain, review, scheduling, and dashboard shapes. */
 export const completeActivityContextSymbol = Symbol("completeActivityContext");
+export const labelOnlyActivityContextSymbol = Symbol("labelOnlyActivityContext");
 
 export type ItemKind = "issue" | "pull_request";
 export type ApplyKind = ItemKind | "all";
 export type DecisionKind = "close" | "keep_open";
 export type WorkCandidateKind = "none" | "manual_review" | "queue_fix_pr";
-export type NextStepAssessment = { kind: "none" | "required" | "maintainer"; text: string };
+export type NextStepAssessment = {
+  kind: "none" | "required" | "maintainer" | "author_hold";
+  text: string;
+};
 export type FailedReviewRetryRevisionKind = "pull_head_sha" | "item_source_revision";
 export interface FailedReviewRetryRevision {
   kind: FailedReviewRetryRevisionKind;
@@ -219,6 +223,7 @@ export interface GitHubIssueListItem {
   user?: GitHubUser;
   labels?: string[];
   pull_request?: unknown;
+  assignees?: GitHubUser[];
   locked?: boolean;
 }
 
@@ -234,6 +239,7 @@ export interface Item {
   author: string;
   authorAssociation: string;
   labels: string[];
+  assignees?: string[];
   locked?: boolean;
   activeLockReason?: string | null;
 }
@@ -433,10 +439,35 @@ export interface ProvenanceEntry {
   verdict: ProvenanceVerdict;
 }
 
-export interface LowValueTest {
+export interface TestCutRange {
   file: string;
-  reason: string;
+  lineStart: number;
+  lineEnd: number;
 }
+
+export type LowValueTest = { file: string; reason: string } & (
+  | {
+      lineStart: number;
+      lineEnd: number;
+      sourceLines?: string[]; // Absent in stored reviews that verified only the survivor.
+      interchangeableWith?: TestCutRange; // Model-only location of the equivalent test to keep.
+      behaviors: {
+        behavior: string;
+        fault: string;
+        survivor: {
+          file: string;
+          line: number;
+          assertion: string;
+          failure: string;
+          inputs: (TestCutRange & { sourceLine: string })[];
+        };
+      }[];
+    }
+  | {
+      // Earlier stored reviews used one witness, or just a file and reason.
+      survivor?: { check: string; regression: string } | { notWorthTesting: string };
+    }
+);
 
 export interface TestingReview {
   proofPath: TestingProofPath;
@@ -619,6 +650,7 @@ export interface Decision {
   /** Runner-owned failure classification for scheduled infrastructure retries. */
   checkoutInspectionFailed?: boolean;
   codexTerminalFailure?: boolean;
+  incidentalDocsPages?: string[];
   fixedRelease?: string | null;
   fixedSha?: string | null;
   fixedAt?: string | null;
@@ -634,7 +666,7 @@ export interface Decision {
   workConfidence: Confidence;
   workPriority: Confidence;
   workReason: string;
-  nextStep?: NextStepAssessment;
+  nextStep?: NextStepAssessment | NextStepAssessment[];
   workPrompt: string;
   workClusterRefs: string[];
   workValidation: string[];
@@ -658,8 +690,10 @@ export interface CompleteActivityContext {
 }
 
 export interface ItemContext {
+  linkedDocsPages?: string[];
   securityReview?: SecurityReview;
   [completeActivityContextSymbol]?: CompleteActivityContext;
+  [labelOnlyActivityContextSymbol]?: CompleteActivityContext;
   issue: unknown;
   comments: unknown[];
   timeline: unknown[];
@@ -667,6 +701,8 @@ export interface ItemContext {
   goodFirstIssueHumanLabelState?: GoodFirstIssueHumanLabelState;
   sourceRevision?: string;
   timelineRevision?: string;
+  /** Source and timeline revision without bot or app activity; label sync only. */
+  humanActivityRevision?: string;
   previousClawSweeperReview?: unknown;
   closingPullRequests?: unknown[];
   referencingMergedPullRequests?: unknown[];
@@ -749,8 +785,15 @@ export interface ReviewPromptTelemetry {
   additionalPromptChars: number;
 }
 
+/** One entry per rendered Git field, never values inferred from prompt text. */
+export interface PromptGitMetadata {
+  oids: string[];
+  historyOids?: string[];
+}
+
 export interface ReviewPromptBuild {
   text: string;
+  gitMetadata?: PromptGitMetadata;
   telemetry: ReviewPromptTelemetry;
 }
 
@@ -1118,6 +1161,7 @@ export interface AuditResult {
 export type ReviewArtifactDestination = "items" | "closed" | "skip_closed";
 
 export interface GitHubRuntimeBudget {
+  leaseCleanupReserveMs?: number;
   startedAtMs: number;
   maxRuntimeMs: number;
   limitReason?: string;
@@ -1409,11 +1453,12 @@ export type PullRequestReviewState = "ready" | "awaiting-maintainer" | "blocked"
 export type PullRequestReviewMarkerState = Exclude<PullRequestReviewState, "awaiting-maintainer">;
 
 export interface PublicBeforeMergeItem {
+  location?: string;
   label: string;
   detail: string;
   state: Exclude<PullRequestReviewState, "ready" | "awaiting-maintainer">;
   /** Explicit routing only; absent ownership must not be inferred from prose. */
-  owner?: "maintainer";
+  owner?: "maintainer" | "author";
 }
 
 export interface PullRequestReviewReadiness {
@@ -1446,6 +1491,8 @@ export type ReviewLedgerItem = {
   mutationObserved: boolean;
   uncertainMutationObserved: boolean;
   terminal: boolean;
+  usage?: { input_tokens: number; output_tokens: number } | null;
+  sourceRevision?: string;
 };
 
 export type ReviewActionLedger = {

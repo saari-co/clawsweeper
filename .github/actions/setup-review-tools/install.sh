@@ -43,12 +43,15 @@ tar -xzf "$review_tools_root/archive.tar.gz" -C "$review_tools_root/bin" truffle
 chmod 700 "$review_tools_root/bin/trufflehog"
 export PATH="$review_tools_root/bin:$PATH"
 version="$(env -i HOME="$review_tools_root" "$review_tools_root/bin/trufflehog" --version 2>&1)"
-[[ "$version" == "trufflehog 3.99.4" ]]
+if [[ "$version" != "trufflehog 3.99.4" ]]; then
+  echo "Trusted review scanner version mismatch." >&2
+  exit 1
+fi
 printf 'A harmless review scanner installation check.\n' > "$review_tools_root/smoke/clean.txt"
 chmod 600 "$review_tools_root/smoke/clean.txt"
 if ! env -i HOME="$review_tools_root" TMPDIR="$review_tools_root" \
   "$review_tools_root/bin/trufflehog" filesystem "$review_tools_root/smoke" \
-  --results=verified,unknown --fail --fail-on-scan-errors --no-update --json --no-color \
+  --results=verified,unknown,unverified --fail --fail-on-scan-errors --no-update --json --no-color \
   > "$review_tools_root/stdout" 2> "$review_tools_root/stderr"; then
   echo "Trusted review scanner smoke failed; diagnostics withheld." >&2
   exit 1

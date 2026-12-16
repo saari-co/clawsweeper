@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { requiredDocsSources } from "./issue-docs-close-evidence.js";
 import { applyHiddenPayloadSecurityReview } from "./repair/security-signals.js";
 import { writeFileSync } from "node:fs";
 import { UserFacingCommandError } from "./command.js";
@@ -17,6 +18,7 @@ import {
 } from "./saari-exact-tuple.js";
 import type { CreateReviewCommandWorkflowDependencies } from "./clawsweeper-review-command-dependencies.js";
 import type { CodexFailureLogKind } from "./clawsweeper-review-core.js";
+import type { ReviewTokenUsage } from "./review-usage.js";
 import type {
   Decision,
   GitInfo,
@@ -69,6 +71,7 @@ export function runPreparedReviewItem(
     exactTupleIdentity?: SaariExactTupleIdentity;
     qualifiedOwnCurrentCheck?: boolean;
     onPrompt?: (prompt: string) => void;
+    onUsage?: (usage: ReviewTokenUsage | null) => void;
   },
   dependencies: PreparedReviewDependencies,
 ) {
@@ -204,13 +207,14 @@ export function runPreparedReviewItem(
           workDir: codexWorkDir,
           additionalPrompt,
           proofScratchDir,
-          prompt: prompt.text,
+          prompt,
           ...(qualifiedOwnCurrentCheck !== undefined ? { qualifiedOwnCurrentCheck } : {}),
           reviewEnv,
           promptFileBytes: itemOutputBudget.promptFileBytes,
           resultFileBytes: itemOutputBudget.resultFileBytes,
           streamFileBytes: itemOutputBudget.streamFileBytes,
           quietLogs: humanLocalReview,
+          ...(options.onUsage ? { onUsage: options.onUsage } : {}),
           ...(localRange ? { extraCodexConfig: [LOCAL_REVIEW_WEB_SEARCH_CONFIG] } : {}),
         }),
     );
@@ -247,6 +251,7 @@ export function writePreparedReviewReport(
     git: GitInfo;
     runtime: ReturnType<typeof runPreparedReviewItem>["runtime"];
     artifactDir: string;
+    targetDir: string;
     snapshotHash: string;
     contentDigest: string;
     reviewPolicy: string;
@@ -294,9 +299,12 @@ export function writePreparedReviewReport(
   } = options;
   const { reviewActionForDecision, reportFileName, markdownFor, renderReviewCommentFromReport } =
     dependencies;
-  const action = reviewActionForDecision({ item, decision, git, runtime });
+  const sources = requiredDocsSources(context, decision, item.repo, git.mainSha, options.targetDir);
+  const docs = sources ? { requiredDocsSources: sources } : {};
+  const action = reviewActionForDecision({ item, decision, git, runtime, ...docs });
   const reportPath = join(artifactDir, reportFileName(item.repo, item.number));
   const markdown = markdownFor({
+    ...docs,
     item,
     context,
     decision,

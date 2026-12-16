@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -20,7 +20,7 @@ import { INTAKE_POLICY, intakeRequest } from "../dist/intake-triage-contract.js"
 import { githubTest, installGhFixture } from "./github-runtime-fixture.ts";
 
 function fixture(t: TestContext) {
-  const root = mkdtempSync(join(tmpdir(), "intake-workflow-"));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "intake-workflow-")));
   const values = {
     CLAWSWEEPER_ACTION_LEDGER_FORCE: "1",
     CLAWSWEEPER_ACTION_LEDGER_DISABLED: "0",
@@ -72,6 +72,7 @@ function fixture(t: TestContext) {
     backend: "responses",
     root,
     readSnapshot: () => structuredClone(live),
+    readComments: () => [],
     fence: (phase) => {
       phases.push(phase);
       return true;
@@ -178,6 +179,127 @@ test("preliminary publication records intent and usage without completing a revi
   assert.ok(events.some((event) => event.attributes?.input_tokens === 100));
   assert.ok(events.some((event) => event.attributes?.completion_reason === "mutation_accepted"));
   assert.ok(!JSON.stringify(events).includes(f.live.body));
+});
+
+test("PR intake does not publish a missing-reproduction label from a body-only classification", async (t) => {
+  // The intake log for openclaw/openclaw#206396 records all three labels despite the Gateway repro.
+  const f = fixture(t);
+  f.live = {
+    ...f.live,
+    kind: "pull_request",
+    headSha: process.env.EXACT_REVIEW_SOURCE_HEAD_SHA!,
+    title: "fix(exec): charge shared pages once in the host memory budget",
+    body: "Run headless Chromium through Gateway exec at a 601 MiB budget. Main kills it in 1.5 s. The PR keeps it alive for the 60 s run.",
+  };
+  const result = await runIntakeWorkflow({
+    ...f.options,
+    kind: "pull_request",
+    backend: "decisions",
+    infer: async (options) => {
+      await options.recordAttempt({ digest: options.request.digest, backend: "decisions" });
+      return {
+        policy: INTAKE_POLICY,
+        digest: options.request.digest,
+        backend: "decisions",
+        outcome: "classified",
+        answers: { category: "bug", reproduction: "missing", environment: "missing" },
+        usage: null,
+        durationMs: 1,
+      };
+    },
+  });
+  assert.deepEqual(result.labels, [
+    "clawsweeper:intake:bug",
+    "clawsweeper:intake:needs-environment",
+  ]);
+  assert.ok(f.writes.some((command) => command.includes("--add-label")));
+  assert.ok(f.writes.every((command) => !command.includes("clawsweeper:intake:needs-repro")));
+});
+
+test("an item with a published review keeps its labels and spends no inference", async (t) => {
+  // Production: openclaw/openclaw#196836 already had its durable review, yet every
+  // re-review re-added clawsweeper:intake:bug and the publisher removed it minutes later.
+  const f = fixture(t);
+  const admission: boolean[] = [];
+  let inferred = false;
+  const result = await runIntakeWorkflow({
+    ...f.options,
+    admissionUnchanged: (value) => admission.push(value),
+    readComments: () => [
+      { user: { login: "reporter" }, body: "<!-- clawsweeper-review-version forged -->" },
+      {
+        user: { login: "clawsweeper[bot]" },
+        body: "Codex review\n\n<!-- clawsweeper-review-version item=42 v=1 -->",
+      },
+    ],
+    infer: async () => {
+      inferred = true;
+      throw Error("must not infer");
+    },
+  });
+  assert.equal(result.outcome, "already_reviewed");
+  assert.equal(inferred, false);
+  assert.deepEqual(admission, [true]);
+  assert.deepEqual(f.writes, []);
+  assert.deepEqual(f.live.labels, ["human-label"]);
+
+  // A marker in a human comment does not count as a published review.
+  const forged = await runIntakeWorkflow({
+    ...f.options,
+    readComments: () => [
+      { user: { login: "reporter" }, body: "<!-- clawsweeper-review-version forged -->" },
+    ],
+  });
+  assert.equal(forged.outcome, "published");
+});
+
+for (const label of ["P2", "issue-rating: 🦞 diamond lobster"]) {
+  githubTest(
+    `intake leaves a bot-classified issue alone before its review comment (${label})`,
+    async (t) => {
+      const f = fixture(t);
+      f.live.labels.push(label);
+      installGhFixture(
+        t,
+        `const login = state.reads ? "maintainer" : "clawsweeper[bot]";
+       state.reads = 1;
+       console.log(JSON.stringify([[{ event: "labeled", actor: { login }, label: { name: ${JSON.stringify(label)} } }]]));`,
+      );
+      assert.equal((await runIntakeWorkflow(f.options)).outcome, "already_reviewed");
+      assert.deepEqual(f.writes, []);
+      assert.equal((await runIntakeWorkflow(f.options)).outcome, "published");
+    },
+  );
+}
+
+test("a stale PR review with a completed cycle keeps intake labels retired", async (t) => {
+  const f = fixture(t);
+  f.live = { ...f.live, kind: "pull_request", headSha: process.env.EXACT_REVIEW_SOURCE_HEAD_SHA! };
+  const body = [
+    "<details>",
+    "<summary>Review history (1 earlier review cycle)</summary>",
+    "",
+    "<!-- clawsweeper-review-history v=1 total=1 -->",
+    "- reviewed 2026-11-28T00:41:30.436Z sha e82f254c86ca100820d1b70e46ca02803b0f8bc5 :: passed. :: none",
+    "",
+    "</details>",
+    "",
+    `<!-- clawsweeper-review-status:stale item=42 reviewed_sha=e82f254c86ca100820d1b70e46ca02803b0f8bc5 current_sha=${f.live.headSha} reason=stale_head -->`,
+    "<!-- clawsweeper-review item=42 -->",
+  ].join("\n");
+  let calls = 0;
+  const result = await runIntakeWorkflow({
+    ...f.options,
+    kind: "pull_request",
+    readComments: () => [{ user: { login: "clawsweeper[bot]" }, body }],
+    infer: (options) => {
+      calls++;
+      return f.options.infer!(options);
+    },
+  });
+  assert.deepEqual(f.writes, []);
+  assert.equal(calls, 0);
+  assert.equal(result.outcome, "already_reviewed");
 });
 
 githubTest("intake reads REST catalog pages from its explicit target repository", async (t) => {

@@ -1,7 +1,15 @@
+import { hasScheduledAdvisoryLabel } from "./scheduled-advisory-policy.js";
+import { scheduledAdvisoryLabelHold } from "./clawsweeper-item-policy.js";
+import {
+  completedIssueReviewAt,
+  legacyIssueMayRepeat,
+  requiresMaintainerReviewRequest,
+} from "./maintainer-review-policy.js";
 import { UserFacingCommandError } from "./command.js";
 import type {
   DueCandidate,
   Item,
+  ExistingReviewIndex,
   PlanCandidateResult,
   PlanSelectionTelemetry,
   PlanShard,
@@ -30,7 +38,7 @@ export function createReviewPlanningSelection(
     shouldPlanItem,
     dueCandidate,
     reviewBackfillCandidate,
-    fetchOpenItemPage,
+    openItemPages,
     fetchHotIntakeItems,
     fetchItem,
     shouldSkipScheduledHotIntakeExactReview,
@@ -38,7 +46,18 @@ export function createReviewPlanningSelection(
   // An open-but-locked conversation can only complete as a guarded no-op, and
   // nothing durable records that skip, so scanning it would re-offer it every
   // tick. Unlocking is an organic webhook event that admits it again.
-  const shouldPlanScannedItem = (item: Item) => !item.locked && shouldPlanItem(item);
+  const shouldPlanScannedItem = (item: Item, reviews: ExistingReviewIndex) =>
+    !item.locked &&
+    (shouldPlanItem(item) ||
+      (requiresMaintainerReviewRequest(item) &&
+        legacyIssueMayRepeat(item, item.kind) &&
+        Boolean(
+          completedIssueReviewAt(
+            reviews.byKey.get(`${item.repo}#${item.number}`)?.markdown,
+            item.repo,
+            item.number,
+          ),
+        )));
 
   function selectCandidates(options: {
     batchSize: number;
@@ -74,7 +93,7 @@ export function createReviewPlanningSelection(
       const { items, pagesScanned } = fetchHotIntakeItems(options.maxPages);
       for (const item of items) {
         if (item.number % options.shardCount !== options.shardIndex) continue;
-        if (!shouldPlanScannedItem(item)) continue;
+        if (!shouldPlanScannedItem(item, reviewIndex)) continue;
         const candidate = dueCandidate(
           item,
           options.itemsDir,
@@ -92,13 +111,11 @@ export function createReviewPlanningSelection(
       return { candidates, scannedPages: pagesScanned };
     }
     let scannedPages = 0;
-    for (let page = 1; page <= options.maxPages; page += 1) {
-      const items = fetchOpenItemPage(page);
-      scannedPages = page;
-      if (items.length === 0) break;
+    for (const { items } of options.maxPages < 1 ? [] : openItemPages()) {
+      scannedPages += 1;
       for (const item of items) {
         if (item.number % options.shardCount !== options.shardIndex) continue;
-        if (!shouldPlanScannedItem(item)) continue;
+        if (!shouldPlanScannedItem(item, reviewIndex)) continue;
         const candidate = dueCandidate(
           item,
           options.itemsDir,
@@ -108,6 +125,7 @@ export function createReviewPlanningSelection(
         );
         if (candidate) due.push(candidate);
       }
+      if (scannedPages >= options.maxPages) break;
     }
     const candidates = selectDueCandidates(due, options.batchSize)
       .slice(0, options.batchSize)
@@ -244,7 +262,16 @@ export function createReviewPlanningSelection(
     minimumActiveShards?: number;
     minimumBackfillReviewAgeMs?: number;
     coverageTrackedItemIds?: ReadonlySet<number>;
+    scheduledReadOnlyAdvisory?: boolean;
   }): PlanCandidateResult {
+    const eligible = (item: Item) =>
+      shouldPlanScannedItem(item, reviewIndex) ||
+      (options.scheduledReadOnlyAdvisory === true &&
+        !item.locked &&
+        hasScheduledAdvisoryLabel(item.repo, item.labels) &&
+        !scheduledAdvisoryLabelHold(item.labels) &&
+        !requiresMaintainerReviewRequest(item) &&
+        (item.assignees?.length ?? 0) === 0);
     const shardCount = planShardCount(options.shardCount);
     const batchSize = Math.max(1, options.batchSize);
     const capacity = batchSize * shardCount;
@@ -307,7 +334,7 @@ export function createReviewPlanningSelection(
     if (options.hotIntake) {
       const { items, pagesScanned } = fetchHotIntakeItems(options.maxPages);
       for (const item of items) {
-        if (!shouldPlanScannedItem(item)) continue;
+        if (!eligible(item)) continue;
         const candidate = dueCandidate(
           item,
           options.itemsDir,
@@ -356,12 +383,10 @@ export function createReviewPlanningSelection(
     }
     let scannedPages = 0;
     const backfill: DueCandidate[] = [];
-    for (let page = 1; page <= options.maxPages; page += 1) {
-      const items = fetchOpenItemPage(page);
-      scannedPages = page;
-      if (items.length === 0) break;
+    for (const { items } of options.maxPages < 1 ? [] : openItemPages()) {
+      scannedPages += 1;
       for (const item of items) {
-        if (!shouldPlanScannedItem(item)) continue;
+        if (!eligible(item)) continue;
         const candidate = dueCandidate(
           item,
           options.itemsDir,
@@ -385,6 +410,7 @@ export function createReviewPlanningSelection(
         );
         if (fallback) backfill.push(fallback);
       }
+      if (scannedPages >= options.maxPages) break;
     }
     const selected = appendFloorBackfillCandidates(
       selectDueCandidates(due, capacity, compareDueCandidates, now),

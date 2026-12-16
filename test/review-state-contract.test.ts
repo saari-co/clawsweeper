@@ -1,4 +1,9 @@
+import { createDecisionParser, reviewDecisionParser } from "../dist/clawsweeper-decision-parser.js";
+import { markdownFor } from "../dist/clawsweeper-report-document.js";
+import { readReviewRecord, updateReviewRecordDecision } from "../dist/review-record.js";
+import { frontMatterValue } from "../dist/report-front-matter.js";
 import { renderReviewCommentFromReport } from "../dist/clawsweeper-report-comment-presentation.js";
+import { pullRequestReviewReadinessFromReport } from "../dist/clawsweeper-report-comment-helpers.js";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -10,11 +15,17 @@ import {
 } from "../dist/clawsweeper-label-policy.js";
 import { firstBeforeMergeAction, previousReviewStatus } from "../dist/clawsweeper-markdown.js";
 import { durableReviewCausalIdentityFromBody } from "../dist/clawsweeper-review-comment-state.js";
+import {
+  parseRoutedCommentCommand,
+  parseTrustedAutomation,
+} from "../dist/repair/comment-router/admission.js";
 interface FindingFixture {
   markdown: string;
   record: Record<string, unknown>;
 }
 import {
+  closeDecision,
+  item,
   markedReviewCommentForTest,
   prRatingReportSection,
   realBehaviorProofReportSection,
@@ -198,10 +209,7 @@ test("the compact v1 fixture matches producer state and identity without snapsho
     ]);
   }
   // Review markers carry typed outcomes without requesting repair actions.
-  assert.match(
-    reviewAutomationMarkersFromReport(reports.ready),
-    /clawsweeper-verdict:needs-human [^>]* hold=not_opted_in findings=0 -->/,
-  );
+  assert.match(reviewAutomationMarkersFromReport(reports.ready), /clawsweeper-verdict:pass /);
   assert.match(
     reviewAutomationMarkersFromReport(reports["awaiting-maintainer"]),
     /clawsweeper-verdict:needs-human [^>]* hold=maintainer_decision findings=0 -->/,
@@ -370,7 +378,7 @@ test("structured next-step intent controls readiness independently of advice wor
   });
   assertReadiness(ready, "ready");
   assert.match(reviewAutomationMarkersFromReport(ready), /clawsweeper-verdict:pass/);
-  for (const text of ["Reproduce the bug on the real runtime before merge.", "None."]) {
+  for (const text of ["Reproduce the bug on the real runtime before merge.", "None.", "- None."]) {
     const required = reviewReport({
       ...optedIn,
       next_step: JSON.stringify({ kind: "required", text }),
@@ -378,6 +386,255 @@ test("structured next-step intent controls readiness independently of advice wor
     assertReadiness(required, "needs-changes");
     assert.doesNotMatch(reviewAutomationMarkersFromReport(required), /clawsweeper-verdict:pass/);
     assert.doesNotMatch(renderReviewCommentFromReport(required, "none"), /Automerge follow-up/);
+  }
+});
+
+test("stored next-step lists preserve every obligation through report rendering and routing", () => {
+  const subject = item({ kind: "pull_request" });
+  const parser = createDecisionParser({
+    neutralizeOwnedSectionSpoofing: (value) => value,
+    sanitizeArchitectureDiagram: (value) => value,
+  });
+  const required = { kind: "required", text: "Record the independent parser verification." };
+  const maintainer = { kind: "maintainer", text: "Approve the current-head security review." };
+  const hold = { kind: "author_hold", text: "Wait for the author to clear the hold." };
+  const raw = (nextStep: unknown) =>
+    closeDecision({
+      decision: "keep_open",
+      closeReason: "none",
+      confidence: "high",
+      overallCorrectness: "patch is correct",
+      nextStep,
+      prRating: {
+        proofTier: "NA",
+        patchTier: "A",
+        overallTier: "A",
+        summary: "Focused.",
+        nextSteps: [],
+      },
+      realBehaviorProof: {
+        status: "not_applicable",
+        evidenceKind: "not_applicable",
+        needsContributorAction: false,
+        summary: "Parser compatibility fixture.",
+        dataModelCompatibility: "not_applicable",
+      },
+    });
+  const reportFor = (nextStep: unknown) =>
+    markdownFor({
+      item: subject,
+      decision: {
+        ...parser.parseStoredDecisionFields(raw(nextStep), subject),
+        localCheckoutAccess: "verified",
+      },
+      context: {
+        issue: {},
+        comments: [],
+        timeline: [],
+        pullRequest: { head: { sha: reviewedHead } },
+      },
+      git: { mainSha: "b".repeat(40), latestRelease: null, releaseStateComplete: true },
+      action: { actionTaken: "kept_open" },
+      reviewMode: "propose",
+      snapshotHash: "fixture",
+      contentDigest: "fixture",
+      reviewPolicy: "fixture",
+      runtime: { model: "fixture", reasoningEffort: "none" },
+      reviewLeaseOwner: "fixture",
+      reviewLeaseCommentId: 42,
+    });
+  for (const nextStep of [undefined, { kind: "none", text: "" }, required, maintainer, hold]) {
+    const report = reportFor(nextStep);
+    assert.deepEqual(readReviewRecord(report)?.decision.nextStep, nextStep);
+    assert.equal(
+      updateReviewRecordDecision(report, () => ({})),
+      report,
+    );
+    if (nextStep) assert.deepEqual(JSON.parse(frontMatterValue(report, "next_step")!), nextStep);
+  }
+  const placeholder = reportFor([{ ...maintainer, text: "- - None." }]);
+  assert.equal(pullRequestReviewReadinessFromReport(placeholder).items[0]?.owner, "maintainer");
+  const steps = [
+    hold,
+    required,
+    maintainer,
+    ...[
+      "retained record 123",
+      "retained record 1234",
+      "compatibility fields",
+      "rendered actions",
+      "routing",
+    ].map((surface) => ({ kind: "required", text: `Verify ${surface}.` })),
+  ];
+  const report = reportFor(steps);
+  assert.deepEqual(readReviewRecord(report)?.decision.nextStep, steps);
+  assert.deepEqual(JSON.parse(frontMatterValue(report, "next_step")!), steps);
+  assert.equal(
+    updateReviewRecordDecision(report, () => ({})),
+    report,
+  );
+  const readiness = pullRequestReviewReadinessFromReport(report);
+  assert.equal(readiness.normalizationFailed, false);
+  assert.equal(readiness.state, "blocked");
+  assert.equal(readiness.items.length, steps.length);
+  assert.equal(readiness.items.at(-1)?.owner, "author");
+  assert.equal(readiness.items.filter((entry) => entry.owner === "maintainer").length, 1);
+  const comment = renderReviewCommentFromReport(report, "none");
+  for (const step of steps) assert.ok(comment.includes(step.text));
+  assert.equal((comment.match(/^- \[ \]/gm) ?? []).length, steps.length);
+  assert.match(reviewAutomationMarkersFromReport(report), /clawsweeper-verdict:human-review/);
+  const trustedAuthors = new Set(["clawsweeper[bot]"]);
+  const trustedComment = { user: { login: "clawsweeper[bot]" }, body: comment };
+  assert.equal(
+    parseTrustedAutomation(trustedComment, { trustedAuthors })?.intent,
+    "clawsweeper_needs_human",
+  );
+  assert.equal(parseRoutedCommentCommand(trustedComment, { trustedAuthors }), null);
+  for (const invalid of [
+    [],
+    [{ kind: "none", text: "" }],
+    [required, { kind: "none", text: "" }],
+    [null],
+    [[required]],
+    [{ ...required, extra: true }],
+    [{ kind: "required", text: " " }],
+  ]) {
+    assert.throws(() => parser.parseStoredDecisionFields(raw(invalid), subject), /nextStep/);
+  }
+  for (const value of [hold, steps]) {
+    assert.deepEqual(reviewDecisionParser.parseDecision(raw(value), subject).nextStep, value);
+  }
+  assert.deepEqual(reviewDecisionParser.parseDecision(raw(steps), item()).nextStep, {
+    kind: "none",
+    text: "",
+  });
+});
+
+test("stored next-step lists share exact finding actions but remain independent of proof", () => {
+  const text = "Show a real runtime trace.";
+  const nextStep = [{ kind: "required", text }];
+  const repeated = reviewReport({}, "", finding(text), { nextStep });
+  assert.equal(pullRequestReviewReadinessFromReport(repeated).items.length, 1);
+  const promoted = reviewReport({}, "", finding(text), { nextStep, risks: [text] });
+  const { items } = pullRequestReviewReadinessFromReport(promoted);
+  assert.ok(items.some((row) => row.state === "needs-changes" && row.detail === text));
+  const report = reviewReport({ author_association: "NONE" }, "", cleanFindings, {
+    nextStep,
+    realBehaviorProof: {
+      status: "missing",
+      evidenceKind: "none",
+      needsContributorAction: true,
+      summary: text,
+      dataModelCompatibility: "not_applicable",
+    },
+  });
+  assert.match(reviewAutomationMarkersFromReport(report), /hold=blocked /);
+  assertReadiness(report.replace("labels: []", 'labels: ["proof: override"]'), "needs-changes");
+});
+
+test("explicit author holds stay author-owned and human-only across proof waivers", () => {
+  const hold = { kind: "author_hold", text: "Keep this PR on hold until the author clears it." };
+  const trustedAuthors = new Set(["clawsweeper[bot]"]);
+  const trustedComment = (body: string) => ({ user: { login: "clawsweeper[bot]" }, body });
+  for (const frontMatter of [
+    { author_association: "MEMBER" },
+    { author_association: "NONE", labels: JSON.stringify(["proof: override"]) },
+  ]) {
+    for (const findings of [cleanFindings, finding()]) {
+      const findingCount = typeof findings === "string" ? 0 : 1;
+      const report = reviewReport(frontMatter, "", findings, {
+        nextStep: hold,
+        realBehaviorProof: {
+          status: "missing",
+          evidenceKind: "none",
+          needsContributorAction: true,
+          summary: "Live validation has not been supplied.",
+          dataModelCompatibility: "not_applicable",
+        },
+      });
+      const comment = assertReadiness(report, "blocked");
+      assert.equal((comment.match(/^- \[ \]/gm) ?? []).length, 1 + findingCount);
+      assert.match(comment, /Wait for the author/);
+      assert.equal(
+        prStatusLabelKindFromReport(report, { comments: [], timeline: [] }, []),
+        "waiting_on_author",
+      );
+      const markers = reviewAutomationMarkersFromReport(report);
+      assert.match(
+        markers,
+        new RegExp(`clawsweeper-verdict:human-review .*hold=blocked findings=${findingCount}`),
+      );
+      assert.doesNotMatch(
+        markers,
+        /clawsweeper-verdict:pass|clawsweeper-verdict:needs-changes|hold=proof/,
+      );
+      assert.equal(
+        parseTrustedAutomation(trustedComment(comment), { trustedAuthors })?.intent,
+        "clawsweeper_needs_human",
+      );
+      assert.equal(parseRoutedCommentCommand(trustedComment(comment), { trustedAuthors }), null);
+    }
+    const cleared = reviewReport(frontMatter, "", cleanFindings, {
+      nextStep: { kind: "none", text: "" },
+    });
+    assertReadiness(cleared, "ready");
+    assert.equal(
+      prStatusLabelKindFromReport(cleared, { comments: [], timeline: [] }, []),
+      "ready_for_maintainer_look",
+    );
+    const unheldFinding = reviewReport(frontMatter, "", finding());
+    assert.equal(
+      parseTrustedAutomation(trustedComment(assertReadiness(unheldFinding, "needs-changes")), {
+        trustedAuthors,
+      })?.intent,
+      "clawsweeper_auto_repair",
+    );
+  }
+  const closing = reviewReport({}, "", finding(), {
+    decision: "close",
+    closeReason: "duplicate_or_superseded",
+    nextStep: hold,
+  });
+  assert.equal(
+    parseTrustedAutomation(trustedComment(renderReviewCommentFromReport(closing)), {
+      trustedAuthors,
+    })?.intent,
+    "autoclose",
+  );
+});
+
+test("author holds preserve independent repair fallbacks without duplicating existing work", () => {
+  const hold = { kind: "author_hold", text: "Wait for author clearance." };
+  const advisory = finding();
+  advisory.record.priority = 3;
+  for (const [overallCorrectness, workCandidate, findings, nextStep, repairs] of [
+    ["patch is incorrect", "none", cleanFindings, hold, 1],
+    ["patch is correct", "queue_fix_pr", cleanFindings, hold, 1],
+    ["patch is incorrect", "queue_fix_pr", cleanFindings, hold, 1],
+    ["patch is incorrect", "queue_fix_pr", finding(), hold, 1],
+    ["patch is incorrect", "queue_fix_pr", advisory, hold, 0],
+    [
+      "patch is incorrect",
+      "queue_fix_pr",
+      cleanFindings,
+      { kind: "required", text: "Complete the independent repair." },
+      1,
+    ],
+  ] as const) {
+    const report = reviewReport({}, "", findings, {
+      overallCorrectness,
+      workCandidate,
+      nextStep,
+    });
+    const held = nextStep.kind === "author_hold";
+    const readiness = pullRequestReviewReadinessFromReport(report);
+    assert.equal(readiness.normalizationFailed, false);
+    assert.equal(readiness.items.filter((item) => item.state === "needs-changes").length, repairs);
+    assert.equal(readiness.items.filter((item) => item.owner === "author").length, held ? 1 : 0);
+    assert.equal(readiness.items.length, repairs + (held ? 1 : 0));
+    const comment = assertReadiness(report, held ? "blocked" : "needs-changes");
+    for (const item of readiness.items) assert.ok(comment.includes(item.detail));
+    assert.equal((comment.match(/^- \[ \]/gm) ?? []).length, readiness.items.length);
   }
 });
 
@@ -744,6 +1001,7 @@ test("every rank-up step of a D or F patch rating is required work, whatever its
     "Wait for CI and ordinary maintainer review.",
   ];
   const report = reviewReport({ pr_rating_patch: "D", pr_rating_overall: "D" }, "", cleanFindings, {
+    nextStep: [{ kind: "required", text: "Wait for CI." }],
     prRating: {
       overallTier: "D",
       proofTier: "NA",
@@ -776,4 +1034,46 @@ test("host blockers name the real owner and reason", () => {
     assertReadiness(incorrect, "needs-changes"),
     /\*\*Correct the reviewed patch\*\* - Focused repair\./,
   );
+});
+
+test("legacy reports remain readable and invalid or withdrawn check receipts hold readiness", () => {
+  const ready = reviewReport();
+  assertReadiness(ready, "ready");
+  const key = "reviewed_required_checks";
+  for (const fence of ["```", "~~~~"]) {
+    const example = `${fence}yaml\n${key}: [{"name":"build","failed":true}]\n${fence}`;
+    assertReadiness(`${ready}\nIllustration only:\n${example}\n`, "ready");
+    assertReadiness(`${ready}\n${example}\n${key}: []\n`, "blocked");
+  }
+  const withdrawn = JSON.stringify([
+    { key: "withdrawn:" + "a".repeat(64), name: "previous", withdrawn: true },
+  ]);
+  for (const raw of [
+    "{",
+    "[]",
+    '[{"key":"build","name":"build","held":false}]',
+    withdrawn,
+    withdrawn + "\n" + key + ": []",
+  ]) {
+    const text = ready.replace(/^---\n/, () => `---\n${key}: ${raw}\n`);
+    assertReadiness(text, "blocked");
+  }
+});
+
+test("a two-field saved check cannot establish readiness", () => {
+  const report = reviewReport().replace(
+    /^---\n/,
+    '---\nreviewed_required_checks: [{"key":"build","name":"build"}]\n',
+  );
+  assertReadiness(report, "blocked");
+});
+
+test("a body-only required-check receipt cannot publish a passing review", () => {
+  const ready = reviewReport();
+  assertReadiness(ready, "ready");
+  const damaged = ready.replace(
+    "\n---\n",
+    '\n---\nreviewed_required_checks: [{"name":"build","failed":true}]\nReceipt continued below.\n',
+  );
+  assertReadiness(damaged, "blocked");
 });

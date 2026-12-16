@@ -23,6 +23,7 @@ import {
   filterReviewContextComments,
 } from "../dist/clawsweeper-context-hydration.js";
 import { parseArgs as parseClawsweeperArgs } from "../dist/clawsweeper-args.js";
+import { CLASSIFICATION_RUBRIC } from "../dist/clawsweeper-policy.js";
 import { REPOSITORY_PROFILES, repositoryProfileFor } from "../dist/repository-profiles.js";
 import { renderReviewSections, reviewPromptSections } from "../dist/review-prompt-sections.js";
 import {
@@ -59,73 +60,6 @@ function renderedContextBudget(context: unknown, subject = item()): string {
   } as Parameters<typeof markdownFor>[0]);
   return sectionValue(report, "Review Context Budget");
 }
-
-test("GitHub review context omits complete reviewed URI quotations and preserves other evidence", () => {
-  const source = readFileSync(new URL("./action-ledger-runtime.test.ts", import.meta.url), "utf8");
-  const uri = [...source.matchAll(/"([^"\n]+)"/g)]
-    .map((match) => match[1]!)
-    .find(
-      (value) =>
-        createHash("sha256").update(value).digest("hex") ===
-        "a728de5dbbef23b8aa5ef2d99060835f4f2fb5a0fa2abb9fe249d08aa09bd09e",
-    );
-  assert.ok(uri, "existing reviewed URI fixture");
-  const controls = [
-    uri + "?new-secret=changed",
-    uri + "/changed",
-    uri + "?new-secret=changed).",
-    uri + "/changed).",
-    uri + ")?new-secret=changed",
-    uri + ".)/changed",
-    uri + "'/changed",
-    uri + "'?new-secret=changed",
-    uri + "\\changed",
-    uri.replace("://", "://changed"),
-    "changed" + uri,
-    "9" + uri,
-    "+" + uri,
-    "-" + uri,
-    "." + uri,
-    "https://docs.example.test/?next=" + uri,
-    "https://docs.example.test/proof",
-  ].flatMap((value) => [value, `url=${value}`, `source:${value}`]);
-  const reference = "[reviewed synthetic URI omitted; inspect test/action-ledger-runtime.test.ts]";
-  const quote = (value: string) =>
-    `Backticks \x60${value}\x60; Markdown [fixture](${value}). Sentence ${value}. Wrapped (${value}); [${value}], {${value}}! Quoted '${value}'. Assigned url=${value}; labelled source:${value}. Pipe|${value}.`;
-  const body = quote(uri);
-  const context = {
-    issue: { body },
-    comments: [{ id: 12, body }],
-    timeline: [],
-    pullReviewComments: controls.map((body, id) => ({ id, body })),
-  };
-  const original = JSON.stringify(context);
-  const target = item({ kind: "pull_request", title: body });
-  const additionalPrompt = "Inspect the supplied request: " + body;
-  const prompt = reviewPromptForTest(target, context, git, additionalPrompt);
-  const jsonText = prompt
-    .split("## GitHub Context\n")[1]!
-    .match(/\x60{3}json\n([\s\S]*?)\n\x60{3}/)![1]!;
-  const rendered = JSON.parse(jsonText);
-  const omitted = quote(reference);
-  assert.equal(rendered.issue.body, omitted);
-  assert.equal(rendered.comments[0].body, omitted);
-  assert.ok(prompt.includes("- Title: " + omitted));
-  assert.deepEqual(
-    rendered.pullReviewComments.map(({ body }: { body: string }) => body),
-    controls,
-  );
-  assert.equal(JSON.stringify(context), original);
-  assert.equal(prompt.split("## Maintainer Request\n\n")[1]?.trim(), additionalPrompt);
-  const introduction =
-    prompt.match(
-      /\n\n## PR Introduction Evidence\n[\s\S]*?\n\x60{3}\n\n## Provenance Evidence\n[\s\S]*?\n\x60{3}\n/,
-    )?.[0] ?? "";
-  assert.equal(
-    reviewPromptTelemetryForTest(target, context, git).contextChars,
-    jsonText.length + introduction.length,
-  );
-});
 
 for (const kind of ["issue", "pull_request"] as const) {
   test(`raw ${kind} body reaches real review JSON with exact bounded late proof coverage`, () => {
@@ -354,6 +288,7 @@ ${scenario === "concrete" ? "- **[P1] Invalidate revoked credentials:** `src/cac
     const comments = [previousComment, disposition];
     const filtered = filterReviewContextComments(comments, 101);
     const previous = extractLatestClawSweeperReview(comments, 101)!;
+    const previousBeforePrompt = structuredClone(previous);
     const prompt = reviewPromptForTest(
       item({ kind: "pull_request", number: 101 }),
       {
@@ -366,7 +301,16 @@ ${scenario === "concrete" ? "- **[P1] Invalidate revoked credentials:** `src/cac
       prompt.split("## GitHub Context\n")[1]!.match(/```json\n([\s\S]*?)\n```/)![1]!,
     );
     assert.deepEqual(input.comments, [disposition]);
-    assert.deepEqual(input.previousClawSweeperReview, previous);
+    assert.deepEqual(previous, previousBeforePrompt);
+    assert.deepEqual(input.previousClawSweeperReview, {
+      ...previous,
+      reviewedSha: "a".repeat(12),
+      coverage: {
+        ...previous.coverage,
+        completedCycle: { ...previous.coverage.completedCycle, sha: "a".repeat(12) },
+      },
+    });
+    assert.equal(previous.coverage.completedCycle?.sha, "a".repeat(40));
     assert.equal(previous.coverage.completedContext, "current_completed_comment");
     assert.equal(
       previous.coverage.discussion,
@@ -431,6 +375,39 @@ test("review prompt assets match tracked files", () => {
     JSON.parse(reviewDecisionSchemaText()),
     JSON.parse(readFileSync("schema/clawsweeper-decision.schema.json", "utf8")),
   );
+});
+
+test("only issue review retains classification; PR review keeps finding severity", () => {
+  const issuePrompt = reviewPromptForTest(item({ kind: "issue" }), {}, git);
+  assert.equal(issuePrompt.split(CLASSIFICATION_RUBRIC).length, 2);
+  assert.match(issuePrompt, /Doctor or Fix button/);
+  const prPrompt = reviewPromptForTest(item({ kind: "pull_request" }), {}, git);
+  assert.ok(!prPrompt.includes(CLASSIFICATION_RUBRIC));
+  const schema = JSON.parse(reviewDecisionSchemaText("pull_request"));
+  for (const field of [
+    "triagePriority",
+    "impactLabels",
+    "maturityLabels",
+    "autoImplementationCandidate",
+  ]) {
+    assert.equal(schema.properties[field], undefined);
+    assert.ok(!schema.required.includes(field));
+  }
+  assert.ok(schema.properties.reviewFindings);
+  assert.ok(!schema.properties.closeReason.enum.includes("stale_version_bug"));
+  const issue = JSON.parse(reviewDecisionSchemaText("issue", true));
+  assert.ok(issue.required.includes("incidentalDocsPages"));
+  assert.ok(issue.required.includes("maturityLabels"));
+  assert.ok(!issue.required.includes("reviewFindings"));
+  assert.ok(!issue.properties.closeReason.enum.includes("abandoned_pr"));
+  for (const variant of [issue, schema]) {
+    assert.deepEqual(variant.required.toSorted(), Object.keys(variant.properties).sort());
+    const labels = variant.properties.labelJustifications.items.properties.label.enum;
+    assert.ok(labels.length > 0);
+    assert.ok(
+      labels.every((label: string) => label.startsWith("merge-risk:") === (variant === schema)),
+    );
+  }
 });
 
 test("assembled review prompt carries no retired live-proof or Mantis guidance", () => {
@@ -689,6 +666,12 @@ test("review prompt counts passing checks and lists only the ones that did not p
     comments: [],
     timeline: [],
     pullChecks: {
+      headSha: "head-sha",
+      requiredChecks: {
+        complete: false,
+        mergeSha: "merge-sha",
+        attempts: [{ name: "merge-only-gate", failed: true }],
+      },
       complete: true,
       checkRuns: [
         { name: "PASSING_LINT", status: "completed", conclusion: "success", app: "github-actions" },
@@ -731,6 +714,8 @@ test("review prompt counts passing checks and lists only the ones that did not p
     ["PENDING_STATUS"],
   );
   assert.equal(rendered.pullChecks.complete, true);
+  assert.equal(rendered.pullChecks.headSha, "head-sha");
+  assert.deepEqual(rendered.pullChecks.requiredChecks, context.pullChecks.requiredChecks);
 });
 
 test("review prompt includes merge state and guards clean behind-branch drift", () => {

@@ -25,7 +25,7 @@ manual.
 | Inspect observer routes and configuration ownership | [Public observer API](public-api.md)          | [Operator configuration](operator-configuration.md) |
 | Prepare proof for a change                          | [Contributing](../CONTRIBUTING.md)            | [Agent instructions](../AGENTS.md)                  |
 | Review a local committed range                      | [Local branch review](commit-sweeper.md)      | `pnpm local-review -- --base origin/main`           |
-| Qualify the full local review artifact              | [Private local package](local-package.md)     | Build, pack, and install outside the checkout       |
+| Qualify the full local review artifact              | [Local review package](local-package.md)       | Build, pack, and install outside the checkout       |
 
 Production mutation commands are intentionally not repeated here. Follow the
 linked runbook, confirm its status and source of truth, and keep deployment,
@@ -69,11 +69,16 @@ everything else requires human comparison with current main.
   local-range export; bounded advisory PR-body handoff and review-content reader
 - [GitHub webhook read model](github-webhook-read-model.md) — active; signed
   ingress, App subscriptions, snapshot freshness, and safety boundary
-- [Review authority contract](review-authority.md) — proposed integration;
-  inert acquisition binding, role classifier, and caller migration boundaries
+- [Review authority contract](review-authority.md) — current requester command
+  contract, private operator observation, and proposed author-cohort integration
 
 ## Configuration and repository onboarding
 
+- [Crabbox proof and snapshot ownership](crabbox-proof.md) — active; pinned
+  portable guidance, consumer proof gates, verification and review-only updates
+
+- [GitHub API limits at openclaw scale](github-api-limits.md) — active audit;
+  every GitHub route we read, its hard limit, and how our reader handles it.
 - [Automation limits](limits.md) — active; validated by
   `pnpm run check:limits`
 - [Target repositories](target-repositories.md) — active; profiles, generic
@@ -126,6 +131,18 @@ everything else requires human comparison with current main.
 
 `docs/proof/**` contains inspectable artifacts for specific changes. Those
 files support their recorded claim but do not override current runbooks.
+
+The active controlled fixtures for PR read-model identity, snapshot bootstrap,
+resumable snapshots, and publication status use the installed Wrangler selected
+by `package.json` and `pnpm-lock.yaml`. Install frozen dependencies before running
+them; they do not acquire a separate toolchain. The retained Wrangler
+4.107.0/4.131.1 launchers outside these active fixtures are historical
+change-specific evidence. Do not run those retained launchers as current
+qualification. If a historical scenario is needed again, qualify it explicitly
+with the current frozen toolchain and record new results separately, preserving
+the original artifacts. `scripts/proof-scheduled-budget.mjs` accepts caller-owned
+tooling rather than downloading a runtime; its historical Miniflare API usage
+needs separate qualification before replay with the current dependency pair.
 
 ### Proof media retention
 

@@ -1,8 +1,17 @@
 import { sha256 } from "./content-hash.js";
 import { basename } from "node:path";
+import { EXACT_TUPLE_CONFIG_ENV } from "./saari-exact-tuple.js";
+import { targetRepositoryProfileOverlayPath } from "./target-repository-config.js";
 import { TRUFFLEHOG_VERSION } from "./review-tool-bootstrap.js";
 import { resolvePatchWitnesses } from "./agent-input-scan-patch.js";
 import { resolveGitObjectMetadata } from "./agent-input-scan-git-metadata.js";
+
+export function usesReviewedFixturePolicy(): boolean {
+  return (
+    targetRepositoryProfileOverlayPath() !== null ||
+    Boolean(process.env[EXACT_TUPLE_CONFIG_ENV]?.trim())
+  );
+}
 
 interface ReviewedFixture {
   fixtureSha256: string;

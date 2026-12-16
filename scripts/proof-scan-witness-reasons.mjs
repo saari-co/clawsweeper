@@ -6,6 +6,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   AgentInputScanError,
   agentInputScanFailureExitCode,
@@ -21,6 +22,9 @@ const git = (cwd, ...args) =>
     stdio: ["ignore", "pipe", "pipe"],
   }).trim();
 const results = [];
+process.env.CLAWSWEEPER_REPOSITORY_PROFILE_OVERLAY = fileURLToPath(
+  new URL("../test/fixtures/saari-exact-tuple-overlay.json", import.meta.url),
+);
 
 try {
   for (const scenario of ["unique", "repeated"]) {

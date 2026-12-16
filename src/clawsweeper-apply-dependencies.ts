@@ -1,3 +1,4 @@
+import type { RequiredDocsSources } from "./issue-docs-close-evidence.js";
 import { type Args } from "./clawsweeper-args.js";
 import type { MergeRiskLabelName } from "./clawsweeper-policy.js";
 import type {
@@ -42,6 +43,7 @@ import type {
 import { type PrCloseCoverageProofRuntime } from "./pr-close-coverage-proof.js";
 import { type RepositoryProfile } from "./repository-profiles.js";
 import type { LiveReadGeneration, LiveReadOptions } from "./live-read-generation.js";
+import type { CloseAppliedCommentResult } from "./clawsweeper-review-comment-publication.js";
 
 export interface CreateApplyDecisionWorkflowDependencies {
   abandonedPrApplyBlockReasonSafe: (
@@ -53,7 +55,11 @@ export interface CreateApplyDecisionWorkflowDependencies {
   addIssueLabel: (number: number, label: string, onMutation?: () => void) => void;
   beginIssueLabelMutationBatch: (number: number) => void;
   applyAuthorPrBudgetStateToReport: (markdown: string, state: AuthorPrBudgetApplyState) => string;
-  applyBlockingProtectedLabels: (labels: readonly string[], closeReason: unknown) => string[];
+  applyBlockingProtectedLabels: (
+    labels: readonly string[],
+    closeReason: unknown,
+    item?: Pick<Item, "repo" | "kind">,
+  ) => string[];
   applyClosedUnmergedCanonicalBlockedReport: (
     markdown: string,
     block: PrCloseCoverageProofGateBlock,
@@ -69,7 +75,11 @@ export interface CreateApplyDecisionWorkflowDependencies {
     markdown: string,
     gateResult: PrCloseCoverageProofGateResult | undefined,
   ) => string;
-  applyProtectedLabelReason: (labels: readonly string[], closeReason: unknown) => string;
+  applyProtectedLabelReason: (
+    labels: readonly string[],
+    closeReason: unknown,
+    item?: Pick<Item, "repo" | "kind">,
+  ) => string;
   applyRuntimeBudgetYieldResults: (number: number, reason: string) => ApplyResult[];
   authorPrBudgetAgeSkipReason: (item: Pick<Item, "createdAt">, now?: number) => string | null;
   authorPrBudgetApplyGateSafe: (
@@ -114,6 +124,15 @@ export interface CreateApplyDecisionWorkflowDependencies {
       bypassGenerationCache?: boolean;
     },
   ) => ItemContext;
+  prepareApplyItemContext: (
+    item: Item,
+    options: {
+      liveReadGeneration: LiveReadGeneration;
+      hasReport: (number: number) => boolean;
+      prepareCounterparts: boolean;
+      includeImplementationLinkedIssue: boolean;
+    },
+  ) => Promise<CreateApplyDecisionWorkflowDependencies["collectItemContext"] | null>;
   commentBody: (comment: Record<string, unknown> | undefined) => string | undefined;
   commentBodyMatches: (
     comment: Record<string, unknown> | undefined,
@@ -164,7 +183,7 @@ export interface CreateApplyDecisionWorkflowDependencies {
     markdown: string;
     itemUrl: string;
     dryRun: boolean;
-  }) => string;
+  }) => CloseAppliedCommentResult;
   ensureDir: (path: string) => void;
   ensureIdeaArchiveLabel: (onMutation?: () => void) => void;
   ensureRuntimeDelayFits: (waitMs: number, phase: string) => void;
@@ -553,6 +572,10 @@ export interface CreateApplyDecisionWorkflowDependencies {
   validateCloseDecision: (
     item: Pick<Item, "kind" | "labels" | "repo"> & Partial<Pick<Item, "authorAssociation">>,
     decision: Decision,
-    options?: { requireCloseComment?: boolean },
+    options?: {
+      requireCloseComment?: boolean;
+      requiredDocsSources?: RequiredDocsSources;
+      reviewedMainSha?: string;
+    },
   ) => { ok: true } | { ok: false; actionTaken: ActionTaken; reason: string };
 }

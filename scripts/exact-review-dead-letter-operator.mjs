@@ -34,7 +34,6 @@ const ACTIVE_RECOVERY_REASONS = new Set([
   "publication_item_active",
   "target_item_active",
 ]);
-const HEAD_MISMATCH_SUPERSEDE_EXCLUDED_REASONS = new Set(["workflow_cancelled"]);
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9:._-]{1,200}$/;
 const OPERATOR_REQUEST_TIMEOUT_MS = 20_000;
 const OPERATOR_DEADLINE_SETTLE_MS = 25;
@@ -840,34 +839,21 @@ async function reconcileDeadLetters({
       }
       continue;
     }
-    const primary = rows.find(
+    let primary = rows.find(
       (row) =>
         row.fresh_recovery.eligible &&
         (!row.fresh_recovery.source_head_sha ||
           row.fresh_recovery.source_head_sha === live.head_sha),
     );
     if (!primary) {
-      const eligibleStaleRows = rows.filter(
+      // Every eligible row here is stale: an older-head artifact never publishes,
+      // whatever ended its run, once a newer-head review is canonical.
+      const supersedeRows = rows.filter(
         (row) =>
           row.fresh_recovery.eligible &&
           row.fresh_recovery.source_head_sha &&
           row.fresh_recovery.source_head_sha !== live.head_sha,
       );
-      const supersedeRows = eligibleStaleRows.filter(
-        (row) => !HEAD_MISMATCH_SUPERSEDE_EXCLUDED_REASONS.has(row.reason_code),
-      );
-      const excludedRows = eligibleStaleRows.filter((row) =>
-        HEAD_MISMATCH_SUPERSEDE_EXCLUDED_REASONS.has(row.reason_code),
-      );
-      if (!supersedeRows.length) {
-        accountSkippedTarget(
-          live.node_id,
-          canonicalTarget,
-          "head_mismatch_out_of_scope",
-          new Error("head-mismatched dead letters have only excluded resolution reasons"),
-        );
-        continue;
-      }
       if (
         !progress.supersessionTargetIds.has(live.node_id) &&
         progress.supersessionTargetIds.size >= MAX_HEAD_MISMATCH_SUPERSEDE_TARGETS
@@ -890,89 +876,80 @@ async function reconcileDeadLetters({
         target: live.canonical_target || canonicalTarget,
         liveHeadSha: live.head_sha,
       });
-      if (!evidence.proven) {
-        accountSkippedTarget(
-          live.node_id,
-          canonicalTarget,
-          "head_mismatch_unproven",
-          new Error(evidence.reason),
-        );
+      if (evidence.proven) {
+        let current;
+        try {
+          current = await inspectRecoveryTarget(
+            live.canonical_target || canonicalTarget,
+            targetReadTokens,
+          );
+        } catch (error) {
+          accountSkippedTarget(
+            live.node_id,
+            canonicalTarget,
+            classifyOperatorSkipReason(error),
+            error,
+          );
+          continue;
+        }
+        if (
+          current.state !== "open" ||
+          current.node_id !== live.node_id ||
+          current.head_sha !== live.head_sha
+        ) {
+          accountSkippedTarget(
+            live.node_id,
+            canonicalTarget,
+            "head_mismatch_revalidation_changed",
+            new Error(
+              "live pull-request identity or head changed after canonical supersession evidence",
+            ),
+          );
+          continue;
+        }
+        const resolutionAliases = [
+          ...new Set([
+            ...groupAliases,
+            ...(current.canonical_target
+              ? [normalizeRecoveryTargetKey(current.canonical_target)]
+              : []),
+          ]),
+        ];
+        const selectedRows = supersedeRows.slice(0, MAX_RESOLUTION_IDS);
+        const resolution = await resolveForReconciliation({
+          queueUrl,
+          secret,
+          rows: selectedRows,
+          note: `automatic reconciliation: stale publication superseded by completed canonical record at newer head ${live.head_sha}; evidence=${evidence.source}`,
+          outcome: "superseded",
+          execute: args.execute,
+          openIds,
+          canonicalTarget: current.canonical_target || live.canonical_target,
+          aliases: resolutionAliases,
+        });
+        if (resolution.blocked) continue;
+        summary.resolved_rows += resolution.resolved;
+        summary.superseded_rows += resolution.resolved;
+        if (resolution.resolved) summary.superseded_targets += 1;
+        if (resolution.unparked) {
+          printReconcileResult(summary);
+          return;
+        }
+        if (supersedeRows.length > selectedRows.length) {
+          accountSkippedTarget(
+            live.node_id,
+            canonicalTarget,
+            "head_mismatch_resolution_partial",
+            new Error("head-mismatch supersession row cap reached"),
+          );
+        }
         continue;
       }
-      let current;
-      try {
-        current = await inspectRecoveryTarget(
-          live.canonical_target || canonicalTarget,
-          targetReadTokens,
-        );
-      } catch (error) {
-        accountSkippedTarget(
-          live.node_id,
-          canonicalTarget,
-          classifyOperatorSkipReason(error),
-          error,
-        );
-        continue;
-      }
-      if (
-        current.state !== "open" ||
-        current.node_id !== live.node_id ||
-        current.head_sha !== live.head_sha
-      ) {
-        accountSkippedTarget(
-          live.node_id,
-          canonicalTarget,
-          "head_mismatch_revalidation_changed",
-          new Error(
-            "live pull-request identity or head changed after canonical supersession evidence",
-          ),
-        );
-        continue;
-      }
-      const resolutionAliases = [
-        ...new Set([
-          ...groupAliases,
-          ...(current.canonical_target
-            ? [normalizeRecoveryTargetKey(current.canonical_target)]
-            : []),
-        ]),
-      ];
-      const selectedRows = supersedeRows.slice(0, MAX_RESOLUTION_IDS);
-      const resolution = await resolveForReconciliation({
-        queueUrl,
-        secret,
-        rows: selectedRows,
-        note: `automatic reconciliation: stale publication superseded by completed canonical record at newer head ${live.head_sha}; evidence=${evidence.source}`,
-        outcome: "superseded",
-        execute: args.execute,
-        openIds,
-        canonicalTarget: current.canonical_target || live.canonical_target,
-        aliases: resolutionAliases,
-      });
-      if (resolution.blocked) continue;
-      summary.resolved_rows += resolution.resolved;
-      summary.superseded_rows += resolution.resolved;
-      if (resolution.resolved) summary.superseded_targets += 1;
-      if (resolution.unparked) {
-        printReconcileResult(summary);
-        return;
-      }
-      if (supersedeRows.length > selectedRows.length) {
-        accountSkippedTarget(
-          live.node_id,
-          canonicalTarget,
-          "head_mismatch_resolution_partial",
-          new Error("head-mismatch supersession row cap reached"),
-        );
-      } else if (excludedRows.length) {
-        accountSkippedTarget(
-          live.node_id,
-          canonicalTarget,
-          "head_mismatch_out_of_scope",
-          new Error("excluded head-mismatched dead letters remain open"),
-        );
-      }
-      continue;
+      // No newer-head review is canonical. The older head can never review
+      // again, so replace the stale rows with one fresh review at the live
+      // head; queue admission decides whether it runs or holds (for example
+      // maintainer_request_required) and a command keeps its obligation.
+      primary = supersedeRows[0];
     }
     if (summary.recovered_targets + recoveries.length >= args.maxRecoveries) {
       accountSkippedTarget(live.node_id, canonicalTarget, "recovery_cap");
@@ -1112,9 +1089,10 @@ async function reconcileDeadLetters({
         printReconcileResult(summary);
         return;
       }
+      // A head-pinned recovery reviews the head observed at planning time.
       if (
         recovery.primary.fresh_recovery.source_head_sha &&
-        recovery.primary.fresh_recovery.source_head_sha !== current.head_sha
+        recovery.live.head_sha !== current.head_sha
       ) {
         recordRecoveryRevalidationAbort(
           summary,
@@ -1122,7 +1100,7 @@ async function reconcileDeadLetters({
           recovery,
           recoveries.slice(index + 1),
           "head_mismatch",
-          new Error("eligible dead-letter source head does not match the live pull-request head"),
+          new Error("live pull-request head changed before recovery"),
         );
         summary.skipped_targets += recoveries.length - individuallySkipped;
         printReconcileResult(summary);
@@ -1280,7 +1258,10 @@ async function reconcileParkedReviews({
       if (target.state === "repository_gone") summary.repository_gone_targets += 1;
     } else if (target.state === "open") {
       summary.open_targets += 1;
-      if (!args.forceUnchanged && !parkedReviewRetryIdentityChanged(row, target)) {
+      if (
+        !(args.forceUnchanged && parkedReviewHasRetryBudget(row)) &&
+        !parkedReviewRetryIdentityChanged(row, target)
+      ) {
         summary.skipped_targets += 1;
         recordSkipReasonCount(summary, "unchanged_review_identity", 1);
       } else if (recoverable.length < args.maxRecoveries) recoverable.push({ row, target });
@@ -1378,7 +1359,10 @@ async function reconcileParkedReviews({
         summary.skipped_targets += 1;
         continue;
       }
-      if (!args.forceUnchanged && !parkedReviewRetryIdentityChanged(candidate.row, current)) {
+      if (
+        !(args.forceUnchanged && parkedReviewHasRetryBudget(candidate.row)) &&
+        !parkedReviewRetryIdentityChanged(candidate.row, current)
+      ) {
         summary.skipped_targets += 1;
         recordSkipReasonCount(summary, "unchanged_review_identity", 1);
         continue;
@@ -1430,6 +1414,21 @@ async function reconcileParkedReviews({
     }
   }
   printResult(summary);
+}
+
+// --force-unchanged resets a spent budget: retry attempts, or the
+// source-drift loop counter the Worker restarts on operator recovery.
+// Policy holds (maintainer request, locked conversation, oversized PR) and
+// incompatible sources have no budget: an unchanged one would only re-park,
+// so it still needs a source change.
+const PARKED_RETRY_BUDGET_REASONS = new Set([
+  "review_retry_exhausted",
+  "dispatch_rejected",
+  "source_drift_loop",
+]);
+
+function parkedReviewHasRetryBudget(row) {
+  return PARKED_RETRY_BUDGET_REASONS.has(row.parked_reason);
 }
 
 function parkedReviewRetryIdentityChanged(row, target) {

@@ -16,7 +16,7 @@ import {
 } from "./manual-publication-policy.js";
 import { ACTION_EVENT_REASON_CODES, ACTION_EVENT_STATUSES } from "./action-ledger.js";
 import { AgentInputScanError, agentInputScanFailureExitCode } from "./agent-input-scan.js";
-import { serializeReviewContext } from "./agent-input-scan-fixtures.js";
+import { serializeReviewContext } from "./agent-input-scan-classifier.js";
 
 import type { Args } from "./clawsweeper-args.js";
 import { boolArg } from "./clawsweeper-args.js";
@@ -191,6 +191,7 @@ export function createReviewCommandWorkflow(dependencies: CreateReviewCommandWor
     pullHeadShaFromContext,
     pullRequestHeadSha,
     recordReviewLogPublication,
+    recordReviewActionLedgerUsage,
     removePullRequestReviewTree,
     renderReviewCommentFromReport,
     reportFileName,
@@ -207,7 +208,7 @@ export function createReviewCommandWorkflow(dependencies: CreateReviewCommandWor
     updateReviewStructuralFrontMatter,
   } = dependencies;
 
-  function reviewCommand(args: Args): void {
+  async function reviewCommand(args: Args): Promise<void> {
     if (boolArg(args.help) && boolArg(args.preflight)) {
       console.log(
         "review --local-range --result-format json --preflight [--base <ref>] [--target-dir <path>] [--output-retention summary]",
@@ -535,9 +536,10 @@ export function createReviewCommandWorkflow(dependencies: CreateReviewCommandWor
           if (item.kind === "pull_request" && (!headSha || !preparePullRequestReviewTree(headSha))) {
             cachePreflightState = "failed";
           } else {
-            const baseSha = context
-              ? asRecord(asRecord(context.pullRequest).base).sha
-              : structuralScanIdentity?.headSha === headSha ? structuralScanIdentity.baseSha : "";
+            const base = asRecord(asRecord(context?.pullRequest).base);
+            const identity = structuralScanIdentity?.headSha === headSha ? structuralScanIdentity : null;
+            const baseSha = context ? base.sha : identity?.baseSha ?? "";
+            const gitMetadata = { oids: [] };
             const inspection = runReviewCheckoutInspection({
               // Structural reuse has no model payload. Hydrated reuse scans the
               // current context too, including source comments.
@@ -549,9 +551,10 @@ export function createReviewCommandWorkflow(dependencies: CreateReviewCommandWor
                       ...(context?.pullFilesRaw ?? []),
                     ]
                   : [],
+                gitMetadata,
               ),
               scanSource: item.kind === "pull_request"
-                ? { kind: "committed", baseSha: typeof baseSha === "string" ? baseSha : "", headSha: headSha ?? "" }
+                ? { kind: "committed", baseSha: typeof baseSha === "string" ? baseSha : "", headSha: headSha ?? "", gitMetadata }
                 : { kind: "prompt" },
               itemNumber: item.number,
               openclawDir: reviewOpenclawDir,
@@ -794,7 +797,7 @@ export function createReviewCommandWorkflow(dependencies: CreateReviewCommandWor
             const structuralProbeStartedAt = Date.now();
             try {
               git = loadReviewGitInfo();
-              structuralRecord = fetchReviewStructuralRecord({
+              structuralRecord = await fetchReviewStructuralRecord({
                 item,
                 git,
                 reviewPolicy,
@@ -921,7 +924,7 @@ export function createReviewCommandWorkflow(dependencies: CreateReviewCommandWor
               let revalidatedPreviousReviewDigest: string | null = null;
               try {
                 git = loadReviewGitInfo();
-                revalidatedStructuralRecord = fetchReviewStructuralRecord({
+                revalidatedStructuralRecord = await fetchReviewStructuralRecord({
                   onPullIdentity: (identity) => { structuralScanIdentity = identity; },
                   item,
                   git,
@@ -1081,7 +1084,7 @@ export function createReviewCommandWorkflow(dependencies: CreateReviewCommandWor
         }
         const contextStartedAt = Date.now();
         hydrationRuns += 1;
-        const context = collectItemContext(item, {
+        const context = await collectItemContext(item, {
               pullRequestPayload,
               fullTimelineForRelations: true,
               reviewCacheDigest: true,
@@ -1159,7 +1162,7 @@ export function createReviewCommandWorkflow(dependencies: CreateReviewCommandWor
           const structuralRevalidationStartedAt = Date.now();
           try {
             git = loadReviewGitInfo();
-            const candidate = fetchReviewStructuralRecord({
+            const candidate = await fetchReviewStructuralRecord({
               item,
               git,
               reviewPolicy,
@@ -1201,14 +1204,14 @@ export function createReviewCommandWorkflow(dependencies: CreateReviewCommandWor
             (structuralCacheRevalidationReasons.get(anchorReason) ?? 0) + 1,
           );
         }
-        const refreshStructuralRecordForVerdict = (): ReviewStructuralRecord | null => {
+        const refreshStructuralRecordForVerdict = async (): Promise<ReviewStructuralRecord | null> => {
           if (!hydratedStructuralAnchor) return null;
           structuralCacheRevalidations += 1;
           const structuralRevalidationStartedAt = Date.now();
           let candidate: ReviewStructuralRecord | null = null;
           try {
             const refreshedGit = loadReviewGitInfo();
-            candidate = fetchReviewStructuralRecord({
+            candidate = await fetchReviewStructuralRecord({
               item,
               git: refreshedGit,
               reviewPolicy,
@@ -1362,7 +1365,7 @@ export function createReviewCommandWorkflow(dependencies: CreateReviewCommandWor
           // prior structural anchor, which names the reviewed target, so the 14-day
           // structural stage cannot extend the one-day drift window.
           const targetDriftCarry = contentCacheReview!.contentDigest !== contentDigest;
-          structuralRecord = targetDriftCarry ? null : refreshStructuralRecordForVerdict();
+          structuralRecord = targetDriftCarry ? null : await refreshStructuralRecordForVerdict();
           const reportPath = join(artifactDir, reportFileName(item.repo, item.number));
           let carried = priorReview!.markdown;
           carried = replaceFrontMatterValue(carried, "reviewed_at", new Date().toISOString());
@@ -1442,6 +1445,7 @@ export function createReviewCommandWorkflow(dependencies: CreateReviewCommandWor
           reviewOutputMediaLimits(outputBudget, proofScratchDir),
           writeOutputMetadata,
         );
+        const usageLedger = reviewLedger;
         const processGateTenant = exactTupleIdentity
           ? saariExactTupleTenant(exactTupleIdentity.repository)
           : undefined;
@@ -1484,6 +1488,7 @@ export function createReviewCommandWorkflow(dependencies: CreateReviewCommandWor
               contextElapsedMs,
               ...(exactTupleIdentity ? { exactTupleIdentity } : {}),
               qualifiedOwnCurrentCheck,
+              onUsage: (usage) => recordReviewActionLedgerUsage(usageLedger, item, usage, context.sourceRevision),
               onPrompt: (prompt) => {
                 diagnosticPrompt = prompt;
               },
@@ -1495,9 +1500,10 @@ export function createReviewCommandWorkflow(dependencies: CreateReviewCommandWor
           ? actionLedgerFailureDisposition(codexFailure.error)
           : null;
         if (codexFailure) codexFailures += 1;
-        structuralRecord = refreshStructuralRecordForVerdict();
+        structuralRecord = await refreshStructuralRecordForVerdict();
         const { action, reportPath } = writePreparedReviewReport(
           {
+            targetDir: reviewOpenclawDir,
             item,
             context,
             decision,

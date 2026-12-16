@@ -41,7 +41,7 @@ export function isFresh(
   return Date.now() - reviewedAt < FRESH_DAYS * DAY_MS;
 }
 export function createReviewPlanningInventory(dependencies: ReviewPlanningDependencies) {
-  const { targetRepo, ghJson, ghJsonLines, normalizeAuthorAssociation } = dependencies;
+  const { targetRepo, ghJson, ghJsonLinesPage, normalizeAuthorAssociation } = dependencies;
   const readModelRequest = dependencies.githubReadModelRequestSync ?? githubReadModelRequestSync;
 
   function isCurrentForCadence(options: {
@@ -133,17 +133,29 @@ export function createReviewPlanningInventory(dependencies: ReviewPlanningDepend
       bucket: schedulerBucket(item, review, now),
     };
   }
-  function fetchOpenItemPage(
-    page: number,
+  /**
+   * Open items one page at a time, following GitHub's cursor link. Numbered
+   * pages stop at 10,000 rows (HTTP 422 at page 100), which a large repository
+   * passes; the generator stops at the last page or when the caller breaks.
+   */
+  function* openItemPages(
     sort: "created" | "updated" = "created",
     direction: "asc" | "desc" = "asc",
-  ): Item[] {
-    const items = ghJsonLines<GitHubIssueListItem>([
-      "api",
-      `repos/${targetRepo()}/issues?state=open&sort=${sort}&direction=${direction}&per_page=100&page=${page}`,
-      "--jq",
-      ".[] | {number,title,html_url,created_at,updated_at,author_association,user:{login:.user.login},labels:[.labels[].name],pull_request:(.pull_request // null),locked}",
-    ]);
+  ): Generator<{ items: Item[]; last: boolean }> {
+    let path: string | null =
+      `repos/${targetRepo()}/issues?state=open&sort=${sort}&direction=${direction}&per_page=100`;
+    while (path) {
+      const page: { items: GitHubIssueListItem[]; nextPath: string | null } = ghJsonLinesPage(
+        path,
+        ".[] | {number,title,html_url,created_at,updated_at,author_association,user:{login:.user.login},labels:[.labels[].name],pull_request:(.pull_request // null),assignees,locked}",
+      );
+      const last = page.nextPath === null || page.items.length < 100;
+      yield { items: openItemsFromPage(page.items), last };
+      if (last) return;
+      path = page.nextPath;
+    }
+  }
+  function openItemsFromPage(items: GitHubIssueListItem[]): Item[] {
     return items
       .map((item) => ({
         repo: targetRepo(),
@@ -156,6 +168,7 @@ export function createReviewPlanningInventory(dependencies: ReviewPlanningDepend
         author: item.user?.login ?? "unknown",
         authorAssociation: normalizeAuthorAssociation(item.author_association),
         labels: item.labels ?? [],
+        assignees: (item.assignees ?? []).map((assignee) => assignee.login ?? "unknown"),
         locked: item.locked === true,
       }))
       .sort((a, b) => a.number - b.number);
@@ -167,13 +180,12 @@ export function createReviewPlanningInventory(dependencies: ReviewPlanningDepend
   } {
     const items: Item[] = [];
     let pagesScanned = 0;
-    for (let page = 1; page <= maxPages; page += 1) {
-      const pageItems = fetchOpenItemPage(page);
-      pagesScanned = page;
-      items.push(...pageItems);
-      if (pageItems.length === 0 || pageItems.length < 100) {
-        return { items, pagesScanned, complete: true };
-      }
+    if (maxPages < 1) return { items, pagesScanned, complete: false };
+    for (const page of openItemPages()) {
+      pagesScanned += 1;
+      items.push(...page.items);
+      if (page.last) return { items, pagesScanned, complete: true };
+      if (pagesScanned >= maxPages) break;
     }
     return { items, pagesScanned, complete: false };
   }
@@ -181,11 +193,13 @@ export function createReviewPlanningInventory(dependencies: ReviewPlanningDepend
     const byNumber = new Map<number, Item>();
     let pagesScanned = 0;
     for (const sort of ["created", "updated"] as const) {
-      for (let page = 1; page <= maxPages; page += 1) {
-        const pageItems = fetchOpenItemPage(page, sort, "desc");
+      if (maxPages < 1) break;
+      let page = 0;
+      for (const { items } of openItemPages(sort, "desc")) {
+        page += 1;
         pagesScanned = Math.max(pagesScanned, page);
-        for (const item of pageItems) byNumber.set(item.number, item);
-        if (pageItems.length === 0 || pageItems.length < 100) break;
+        for (const item of items) byNumber.set(item.number, item);
+        if (page >= maxPages) break;
       }
     }
     return {
@@ -290,6 +304,7 @@ export function createReviewPlanningInventory(dependencies: ReviewPlanningDepend
         author: issue.user?.login ?? "unknown",
         authorAssociation: normalizeAuthorAssociation(issue.author_association),
         labels,
+        assignees: (issue.assignees ?? []).map((assignee) => assignee.login ?? "unknown"),
         locked: issue.locked === true,
         activeLockReason: issue.active_lock_reason ?? null,
       },
@@ -319,8 +334,9 @@ export function createReviewPlanningInventory(dependencies: ReviewPlanningDepend
     isFresh,
     isCurrentForCadence,
     dueCandidate,
+    issueActivityIsOwnedReviewWrite,
     reviewBackfillCandidate,
-    fetchOpenItemPage,
+    openItemPages,
     fetchOpenItems,
     fetchHotIntakeItems,
     fetchOpenItemNumbers,

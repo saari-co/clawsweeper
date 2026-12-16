@@ -546,9 +546,15 @@ export function mergeCommandProgressSection(
   },
 ) {
   const sourceBody = body
+    // Retire the intake sentence only in the bot acknowledgement header.
+    // A quotation or note elsewhere in the comment belongs to its author.
+    .replace(
+      /^(<!-- clawsweeper-command-ack:\d+ -->(?:\r?\n<!-- clawsweeper-command-status:[^>\r\n]+-->)?(?:\r?\n🦞👀)?)\r?\nExact review queued\.(?=\r?\n|$)/,
+      "$1",
+    )
     .replace(
       /\n*<!--\s*clawsweeper-review-status:started\b[^>]*-->\s*<!--\s*clawsweeper-command-review-lease\s+item=[1-9]\d*\s*-->\s*$/i,
-      "",
+      options.state === "Waiting for publication" ? "$&" : "",
     )
     .trimEnd();
   const section = renderCommandProgressSection(options);
@@ -667,7 +673,7 @@ function renderCommandProgressSection(options: Pick<Options, "state" | "detail" 
   const lines = [
     PROGRESS_START,
     "Re-review progress:",
-    `- State: ${options.state}`,
+    `- State: ${options.state === "Waiting for publication" ? "Waiting" : options.state}`,
     `- Detail: ${options.detail}`,
   ];
   if (options.runUrl) lines.push(`- Run: ${options.runUrl}`);

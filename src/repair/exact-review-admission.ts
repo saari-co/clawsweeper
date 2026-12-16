@@ -1,3 +1,9 @@
+import { scheduledAdvisoryLabelHold } from "../clawsweeper-item-policy.js";
+import {
+  isScheduledReadOnlyDecision,
+  isScheduledIssueRepeat,
+  hasScheduledSecurityHold,
+} from "../scheduled-advisory-policy.js";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { oversizedPullRequestAdmission } from "../clawsweeper-oversized-pr-policy.js";
 import { classifyScheduledReviewNoop } from "../scheduled-review-noop.js";
@@ -7,6 +13,7 @@ import { issueSourceRevisionSha256 } from "./issue-source-guard.js";
 import { readExactReviewLiveItem } from "./exact-review-live-item.js";
 import {
   isExplicitReviewRequest,
+  legacyIssueMayRepeat,
   requiresMaintainerReviewRequest,
   verifiedMaintainerAuthorAssociation,
 } from "../maintainer-review-policy.js";
@@ -127,11 +134,14 @@ export function exactReviewAdmission(output: Output): void {
       );
     }
   }
+  const issueRepeat = isScheduledIssueRepeat(decision, repo, Number(number));
+  const repeatEligible =
+    issueRepeat && legacyIssueMayRepeat(issue, pullRequest ? "pull_request" : "issue");
   if (
     open &&
     !locked &&
-    requiresMaintainerReviewRequest(issue) &&
-    !isExplicitReviewRequest(decision)
+    !isExplicitReviewRequest(decision) &&
+    (issueRepeat ? !repeatEligible : requiresMaintainerReviewRequest(issue))
   ) {
     output({
       ...terminal,
@@ -143,6 +153,48 @@ export function exactReviewAdmission(output: Output): void {
       `::notice::Skipping automatic review of ${repo}#${number}: maintainer review requires an explicit request.`,
     );
     return;
+  }
+  const scheduledReadOnly = isScheduledReadOnlyDecision(decision);
+  let restrictedPull: Record<string, unknown> | undefined;
+  if (open && !locked && scheduledReadOnly) {
+    const labels = Array.isArray(issue.labels)
+      ? issue.labels.map((value) =>
+          typeof value === "string" ? value : String((value as { name?: unknown })?.name ?? ""),
+        )
+      : [];
+    const hold = scheduledAdvisoryLabelHold(labels);
+    // A canonical issue repeat informs its assignee. Advisory-only reviews
+    // (including PRs) still stop at human ownership.
+    const assignmentHold =
+      !repeatEligible && Array.isArray(issue.assignees) && issue.assignees.length > 0;
+    // These reads precede reservation, reactions, checkout and model work.
+    // A failed read cannot turn an unresolved security finding into permission.
+    if (pullRequest) restrictedPull = JSON.parse(read(`pulls/${number}`));
+    const head = pullRequest
+      ? String((restrictedPull?.head as { sha?: unknown })?.sha ?? "")
+      : undefined;
+    if (pullRequest && !/^[0-9a-f]{40}$/i.test(head ?? ""))
+      throw new Error("scheduled advisory review requires a live PR head");
+    const comments: unknown[] = JSON.parse(
+      read(`issues/${number}/comments?per_page=100`, "--paginate", "--slurp"),
+    ).flat();
+    const securityHold =
+      !hold && !assignmentHold && hasScheduledSecurityHold(comments, Number(number), head);
+    if (hold || assignmentHold || securityHold) {
+      output({
+        ...terminal,
+        scheduled_semantic_noop: "true",
+        // Scheduled planning already drops label- and ownership-held items, but
+        // it cannot see the finding comment: without a hold the queue would
+        // re-offer this unchanged item every tick. New input releases it.
+        ...(securityHold ? { review_hold: "security_review_hold" } : {}),
+        item_kind: pullRequest ? "pull_request" : "issue",
+      });
+      console.error(
+        `::notice::Skipping scheduled read-only review of ${repo}#${number}: ${hold ? "independent label hold" : assignmentHold ? "assigned human ownership" : "current security review hold"}.`,
+      );
+      return;
+    }
   }
   const hasCommandContext = Boolean(decision.commandStatusMarker || decision.statusCommentId);
   let issueComments: unknown[] | undefined;
@@ -165,9 +217,9 @@ export function exactReviewAdmission(output: Output): void {
   let liveHeadSha = "";
   if (open && !locked && pullRequest) {
     const observedAt = new Date().toISOString();
-    let pull: Record<string, unknown> | undefined;
+    let pull: Record<string, unknown> | undefined = restrictedPull;
     try {
-      pull = JSON.parse(read(`pulls/${number}`));
+      pull ??= JSON.parse(read(`pulls/${number}`));
     } catch (error) {
       console.error(ghErrorText(error));
       console.error(

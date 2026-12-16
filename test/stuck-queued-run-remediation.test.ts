@@ -197,6 +197,37 @@ test("records 500-500 as a permanent zombie and never selects it again", async (
   assert.equal(nextPlan.candidates[0]?.reason, "permanent_zombie");
 });
 
+test("a 409 for a run read as queued records a zombie for both GitHub messages", async () => {
+  for (const message of [
+    "Cannot cancel a workflow run that has not been queued yet.",
+    "Cannot cancel a workflow run that is not in progress.",
+  ]) {
+    const candidate = queuedRun(100, 180);
+    const plan = selection(
+      [candidate],
+      [
+        newerRun(1, candidate, "completed"),
+        newerRun(2, candidate, "completed"),
+        newerRun(3, candidate, "completed"),
+      ],
+    );
+    const zombieState = new Map();
+    const calls: string[] = [];
+    const action = await remediateCandidate({
+      candidate: plan.selected[0],
+      zombieState,
+      now: "2026-08-12T04:00:00Z",
+      postCancellation: async (_runId: string, endpoint: string) => {
+        calls.push(endpoint);
+        return { ok: false, status: 409, body: JSON.stringify({ message }) };
+      },
+    });
+    assert.deepEqual(calls, ["cancel"]);
+    assert.equal(action.outcome, "permanent_zombie_recorded");
+    assert.equal(zombieState.get("100")?.reason, "cancel_http_409");
+  }
+});
+
 test("does not force-cancel when regular cancellation fails with a non-500 status", async () => {
   const candidate = queuedRun(100, 180);
   const plan = selection(
@@ -653,6 +684,103 @@ test("mid-remediation throttling stops after completed actions and exits success
   }
 });
 
+test("a busy workflow reads one history page, cancels, and records never-queued ghosts", async () => {
+  const scratch = await mkdtemp(join(tmpdir(), "clawsweeper-stuck-busy-"));
+  const output = join(scratch, "summary.json");
+  const zombieOutput = join(scratch, "zombies.json");
+  const zombieSeed = join(scratch, "seed.json");
+  await writeFile(zombieSeed, '{"schema_version":1,"zombies":[]}\n', "utf8");
+  const ghost = queuedRun(100, 3 * 24 * 60);
+  const stuck = queuedRun(101, 180);
+  // Newest first, as GitHub returns them: the first page is all newer started runs.
+  const newestPage = Array.from({ length: 100 }, (_, index) => ({
+    id: 10_000 - index,
+    workflow_id: workflowId,
+    status: "completed",
+    created_at: new Date(nowMs - index * 60_000).toISOString(),
+  }));
+  const historyPages: string[] = [];
+  const requests: string[] = [];
+  const server = createServer((request, response) => {
+    const url = new URL(request.url || "/", "http://loopback.invalid");
+    requests.push(`${request.method} ${url.pathname}`);
+    const base = "/repos/openclaw/clawsweeper";
+    const json = (status: number, body: unknown) => {
+      response.writeHead(status, { "content-type": "application/json" });
+      response.end(JSON.stringify(body));
+    };
+    if (request.method === "GET" && url.pathname === `${base}/actions/runs`) {
+      const runs = url.searchParams.get("status") === "queued" ? [ghost, stuck] : [];
+      return json(200, { total_count: runs.length, workflow_runs: runs });
+    }
+    if (request.method === "GET" && url.pathname === `${base}/actions/workflows/42/runs`) {
+      historyPages.push(url.searchParams.get("page") || "");
+      return json(200, { total_count: 2500, workflow_runs: newestPage });
+    }
+    if (request.method === "GET" && url.pathname === `${base}/actions/runs/100`) {
+      return json(200, ghost);
+    }
+    if (request.method === "GET" && url.pathname === `${base}/actions/runs/101`) {
+      return json(200, stuck);
+    }
+    if (request.method === "POST" && url.pathname === `${base}/actions/runs/100/cancel`) {
+      return json(409, { message: "Cannot cancel a workflow run that has not been queued yet." });
+    }
+    if (request.method === "POST" && url.pathname === `${base}/actions/runs/101/cancel`) {
+      response.writeHead(202).end();
+      return;
+    }
+    response.writeHead(404).end();
+  });
+  await new Promise<void>((resolveListen, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolveListen);
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  try {
+    const result = await runProduction({
+      apiUrl: `http://127.0.0.1:${address.port}`,
+      sharedDeadlineMs: Date.now() + DEAD_LETTER_RESERVED_MS + 30_000,
+      output,
+      zombieOutput,
+      zombieSeed,
+      execute: true,
+    });
+    assert.equal(result.exitCode, 0, result.stderr);
+    assert.deepEqual(historyPages, ["1"]);
+    const summary = JSON.parse(await readFile(output, "utf8"));
+    assert.equal(summary.deadline_reached, false);
+    assert.deepEqual(summary.actions, [
+      {
+        run_id: "100",
+        outcome: "permanent_zombie_recorded",
+        cancel_status: 409,
+        force_cancel_status: null,
+      },
+      {
+        run_id: "101",
+        outcome: "cancel_requested",
+        cancel_status: 202,
+        force_cancel_status: null,
+      },
+    ]);
+    assert.ok(!requests.includes("POST /repos/openclaw/clawsweeper/actions/runs/100/force-cancel"));
+    const zombies = JSON.parse(await readFile(zombieOutput, "utf8"));
+    assert.deepEqual(
+      zombies.zombies.map((zombie: { run_id: string; reason: string }) => [
+        zombie.run_id,
+        zombie.reason,
+      ]),
+      [["100", "cancel_http_409"]],
+    );
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    await rm(scratch, { recursive: true, force: true });
+  }
+});
+
 test("slow workflow discovery stops at the shared deadline with dead-letter headroom intact", async () => {
   const scratch = await mkdtemp(join(tmpdir(), "clawsweeper-stuck-deadline-"));
   const output = join(scratch, "summary.json");
@@ -687,19 +815,19 @@ test("slow workflow discovery stops at the shared deadline with dead-letter head
   });
   const address = server.address();
   assert.ok(address && typeof address !== "string");
-  const sharedDeadlineMs = Date.now() + DEAD_LETTER_RESERVED_MS + 1500;
-  const startedAt = Date.now();
+  const workWindowMs = 1500;
   try {
     const result = await runProduction({
       apiUrl: `http://127.0.0.1:${address.port}`,
-      sharedDeadlineMs,
+      sharedDeadlineMs: { afterStartupMs: DEAD_LETTER_RESERVED_MS + workWindowMs },
       output,
       zombieOutput,
       zombieSeed,
     });
     assert.equal(result.exitCode, 0, result.stderr);
-    assert.ok(Date.now() - startedAt < 5000, "the 20-second history request must be cut short");
     const summary = JSON.parse(await readFile(output, "utf8"));
+    const startedAt = summary.deadline.shared_deadline_ms - DEAD_LETTER_RESERVED_MS - workWindowMs;
+    assert.ok(Date.now() - startedAt < 5000, "the 20-second history request must be cut short");
     assert.equal(summary.deadline_reached, true);
     assert.equal(summary.workflow_discovery.distinct_stale_workflows, runs.length);
     assert.equal(summary.workflow_discovery.inspected_workflows, 1);
@@ -734,7 +862,7 @@ async function runProduction({
   execute = false,
 }: {
   apiUrl: string;
-  sharedDeadlineMs: number;
+  sharedDeadlineMs: number | { afterStartupMs: number };
   output: string;
   zombieOutput: string;
   zombieSeed: string;
@@ -752,12 +880,20 @@ async function runProduction({
     zombieSeed,
   ];
   if (execute) args.push("--execute");
+  // The workflow gives a running process an absolute deadline. Start the short
+  // history-request window after Node boots, before the real CLI reads its env.
+  if (typeof sharedDeadlineMs !== "number") {
+    const setup = `process.env.EXACT_REVIEW_RECONCILE_DEADLINE_MS = String(Date.now() + ${sharedDeadlineMs.afterStartupMs});`;
+    args.unshift("--import", `data:text/javascript,${encodeURIComponent(setup)}`);
+  }
   const child = spawn(process.execPath, args, {
     env: {
       ...process.env,
       GITHUB_API_URL: apiUrl,
       GITHUB_TOKEN: "deadline-test-token",
-      EXACT_REVIEW_RECONCILE_DEADLINE_MS: String(sharedDeadlineMs),
+      ...(typeof sharedDeadlineMs === "number"
+        ? { EXACT_REVIEW_RECONCILE_DEADLINE_MS: String(sharedDeadlineMs) }
+        : {}),
     },
     stdio: ["ignore", "pipe", "pipe"],
   });

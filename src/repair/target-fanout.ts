@@ -7,7 +7,13 @@ import {
 import { requireRecord as record, errorSummary as errorMessage } from "../value-coerce.js";
 import { runCommand } from "./command-runner.js";
 import { createHmac, createHash } from "node:crypto";
-import { censusHttpControl, runReviewCoverageCensus } from "./review-coverage-census.js";
+import {
+  censusHttpControl,
+  censusOperationalFailure,
+  runReviewCoverageCensus,
+  prepareCensusObservation,
+  type PreparedCensusObservation,
+} from "./review-coverage-census.js";
 import { CENSUS } from "../review-coverage-census.js";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
@@ -157,6 +163,21 @@ export async function runTargetFanout(argv: string[]): Promise<void> {
   const publishUrl = stringArg(args["publish-url"], "");
   const coverageProtocol = stringArg(args["coverage-protocol"], "v2");
   if (!["v1", "v2"].includes(coverageProtocol)) throw new Error("unsupported coverage protocol");
+  let observation: PreparedCensusObservation | null = null;
+  let observationFailure: { error: unknown } | undefined;
+  const readCoverageCounts = async (repositories: readonly SelectedRepository[]) => {
+    if (publishUrl && coverageProtocol === "v2") {
+      try {
+        observation = await prepareCensusObservation({
+          baseUrl: publishUrl,
+          secret: process.env.CLAWSWEEPER_WEBHOOK_SECRET ?? "",
+        });
+      } catch (error) {
+        observationFailure = { error };
+      }
+    }
+    return loadRepositoryOpenCounts(repositories);
+  };
   const publishCoverage = async (
     repositories: readonly SelectedRepository[],
     openCounts: ReadonlyMap<string, RepositoryOpenCounts>,
@@ -169,7 +190,9 @@ export async function runTargetFanout(argv: string[]): Promise<void> {
       });
       return { protocol: "v1" };
     }
+    if (observationFailure) throw observationFailure.error;
     const result = await runReviewCoverageCensus({
+      observation,
       repositories: repositories.map((repo) => {
         const counts = openCounts.get(repo.targetRepo);
         if (!counts?.repositoryId || !counts.observedAt)
@@ -204,6 +227,10 @@ export async function runTargetFanout(argv: string[]): Promise<void> {
       }),
       query: (query) =>
         JSON.parse(runGh(["api", "graphql", "-f", "query=" + query], publicInventoryEnv())),
+      onDiagnostic: (d) =>
+        console.warn(
+          `[target-fanout] coverage census failure phase=${d.phase} category=${d.category}${d.operation ? ` operation=${d.operation} fault=${d.fault}` : ""}${d.readFault ? ` read_fault=${d.readFault}` : ""} queries=${d.queries} accepted=${d.accepted} failed=${d.failed}`,
+        ),
     });
     return {
       protocol: "v2",
@@ -222,7 +249,7 @@ export async function runTargetFanout(argv: string[]): Promise<void> {
       let collectionFailure: { error: unknown } | undefined;
       try {
         const repositories = await loadEligibleRepositories(config, options.owners);
-        const openCounts = loadRepositoryOpenCounts(repositories);
+        const openCounts = await readCoverageCounts(repositories);
         const progress = await publishCoverage(repositories, openCounts);
         console.error(JSON.stringify({ coverage_collection: progress }));
       } catch (error) {
@@ -251,7 +278,7 @@ export async function runTargetFanout(argv: string[]): Promise<void> {
       return;
     }
     const repositories = await loadEligibleRepositories(config, options.owners);
-    const openCounts = loadRepositoryOpenCounts(repositories);
+    const openCounts = await readCoverageCounts(repositories);
     const now = Date.now(),
       snapshot = loadReviewCoverageInventory(repositories, openCounts, now);
     process.stdout.write(
@@ -279,14 +306,14 @@ export async function runTargetFanout(argv: string[]): Promise<void> {
   let planningRepositories: readonly SelectedRepository[] = repositories;
   let reviewCandidateCapacity: number | null = null;
   if (mode === "normal-review" || mode === "hot-intake") {
-    const openCounts = loadRepositoryOpenCounts(repositories);
+    const openCounts = await readCoverageCounts(repositories);
     if (publishUrl) {
       try {
         await publishCoverage(repositories, openCounts);
       } catch (error) {
         console.error(
           "[target-fanout] WARNING: live review inventory did not publish; continuing without blocking scheduled fanout work: " +
-            errorMessage(error),
+            censusOperationalFailure(error),
         );
       }
     }
@@ -306,11 +333,11 @@ export async function runTargetFanout(argv: string[]): Promise<void> {
   }
   if (mode === "audit" && publishUrl) {
     try {
-      await publishCoverage(repositories, loadRepositoryOpenCounts(repositories));
+      await publishCoverage(repositories, await readCoverageCounts(repositories));
     } catch (error) {
       console.error(
         "[target-fanout] WARNING: live review inventory did not publish; continuing without blocking scheduled fanout work: " +
-          errorMessage(error),
+          censusOperationalFailure(error),
       );
     }
   }

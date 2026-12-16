@@ -344,7 +344,18 @@ syncs, move `updated_at` and feed hot intake. If that review ends in another
 source-drift requeue, the item re-parks immediately. Older scheduled offers
 dedupe with reason `source_drift_loop`. A source-drift
 requeue that still carries command context continues that command's status
-lifecycle, so it is neither counted nor parked. The parked item spends no review
+lifecycle, so it is never parked. It still counts toward the limit when it is
+the command's own self-feeding generation: a direct lifecycle requeue, or a
+deferred publisher's continuation of its held command. At the limit, a direct
+requeue creates no successor, and the command is finalized with the
+`policy_noop` lifecycle disposition. This applies on both the `/complete`
+callback and workflow-run reconciliation, and the `Complete` status names the
+source-drift limit and asks for a new review once changes settle. A held
+continuation is deduped with reason `requeue_limit_reached` and is not
+admitted. The publisher's `requeue` record ends the command as `superseded`,
+and because the budget is exhausted, its status gives the same source-drift
+explanation instead of naming a newer review. The next explicit command or organic event resets the counter.
+The parked item spends no review
 capacity, appears under `parked_reasons.source_drift_loop`, is operator-listable
 through the parked-review routes, and still receives the five-minute terminal
 check that removes closed or advanced targets. Set the limit to `0` to disable
@@ -353,11 +364,15 @@ it as absent before the limit check, and parking never refreshes an expired row.
 
 Deterministic no-op holds stop the other observed self-feeding shape without a
 counter. When a review run completes successfully on the guarded locked-conversation
-path, the oversized PR path, or the maintainer-request guard, sweep.yml sends
-`review_hold` (`locked_conversation`, `oversized_pull_request`, or
-`maintainer_request_required`) with the lease completion.
+path, the oversized PR path, the maintainer-request guard, or the scheduled
+read-only skip for a current ClawSweeper security finding, sweep.yml sends
+`review_hold` (`locked_conversation`, `oversized_pull_request`,
+`maintainer_request_required`, or `security_review_hold`) with the lease
+completion. Scheduled planning already drops label-held and assigned items, so
+those admission skips send no hold; the security finding lives in a comment the
+planner cannot see.
 Without command context, without input that arrived during the lease, and (for
-oversized PRs) with a pinned head, the queue keeps the row parked under that
+oversized PRs and PR security holds) with a pinned head, the queue keeps the row parked under that
 reason instead of deleting it. Scheduled offers then dedupe with that
 `dedupe_reason`, automatic recoveries dedupe with `dedupe_scope: review_hold`,
 and neither claims a run, so neither debits the scheduled budget nor counts

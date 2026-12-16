@@ -257,6 +257,117 @@ test("intentional policy epoch releases on automatic admission without failed co
   assert.equal(next.decision.additionalPrompt, undefined);
 });
 
+test("an epoch change releases a quiet automatic scanner hold without a new offer", async () => {
+  for (const [scenario, command, released] of [
+    // A quiet automatic hold has no future offer to release it.
+    [
+      "automatic",
+      { sourceAction: "synchronize", commandStatusMarker: undefined, additionalPrompt: undefined },
+      true,
+    ],
+    // A command hold keeps needing a fresh command.
+    ["command", {}, false],
+  ] as const) {
+    const f = await refused({ command });
+    const held = await stored(f);
+    assert.equal(held.parkedReason, "scanner_refused", scenario);
+    // Same epoch: the hold stays.
+    await new ExactReviewQueue({ storage: f.storage }, f.env).alarm();
+    assert.equal((await stored(f)).parkedReason, "scanner_refused", scenario);
+    await new ExactReviewQueue(
+      { storage: f.storage },
+      { ...f.env, EXACT_REVIEW_RETRY_POLICY_EPOCH: "2" },
+    ).alarm();
+    const next = await stored(f);
+    if (released) {
+      // The refused revision is terminal in its lifecycle record.
+      assert.ok(next.revision > held.revision, scenario);
+      assert.notEqual(next.state, "parked", scenario);
+      assert.equal(next.parkedReason, undefined, scenario);
+      assert.equal(next.scannerRefusal, undefined, scenario);
+      assert.equal(next.reviewRetryPolicyEpoch, "2", scenario);
+    } else {
+      assert.equal(next.parkedReason, "scanner_refused", scenario);
+    }
+  }
+});
+
+test("a released scanner hold can record the outcome of its new review", async () => {
+  const f = await refused({
+    command: {
+      sourceAction: "synchronize",
+      commandStatusMarker: undefined,
+      additionalPrompt: undefined,
+    },
+  });
+  const held = await stored(f);
+  const terminal = (queue: ExactReviewQueue, revision: number, kind: string) =>
+    queue.fetch(
+      new Request("https://queue/lifecycle/terminal-disposition", {
+        method: "POST",
+        body: JSON.stringify({
+          canonical_target_key: "openclaw/openclaw#1455",
+          fence_key: held.key,
+          revision,
+          kind,
+        }),
+      }),
+    );
+  // The refusal already recorded the refused revision's terminal lifecycle fact.
+  const released = new ExactReviewQueue(
+    { storage: f.storage },
+    { ...f.env, EXACT_REVIEW_RETRY_POLICY_EPOCH: "2" },
+  );
+  await released.alarm();
+  const next = await stored(f);
+  // Production 409: the new review's routed outcome must not collide with it.
+  const routed = await terminal(released, next.revision, "review_completed_routed");
+  assert.equal(routed.status, 200, await routed.text());
+});
+
+test("epoch release fills only free dispatch slots", async () => {
+  const storage = new MemoryDurableStorage();
+  const items = {};
+  for (let number = 1; number <= 25; number++) {
+    const item = leasedExactReviewQueueItem(number, "held");
+    Object.assign(item, {
+      state: "parked",
+      parkedReason: "scanner_refused",
+      scannerRefusal: { observedAt: 1, runId: "1" },
+      reviewRetryPolicyEpoch: "1",
+      leaseId: undefined,
+      claimedRunId: undefined,
+      decision: { ...item.decision, sourceAction: "synchronize" },
+    });
+    items[item.key] = item;
+  }
+  // Backed-off pending reviews hold no dispatch slot; one ready review does.
+  for (let number = 100; number < 115; number++) {
+    const item = leasedExactReviewQueueItem(number, "backoff");
+    Object.assign(item, {
+      state: "pending",
+      leaseId: undefined,
+      claimedRunId: undefined,
+      nextAttemptAt: Date.now() + 60 * 60_000,
+    });
+    items[item.key] = item;
+  }
+  const ready = leasedExactReviewQueueItem(200, "ready");
+  Object.assign(ready, { state: "pending", leaseId: undefined, claimedRunId: undefined });
+  items[ready.key] = ready;
+  await storage.put("exact-review-queue", { deliveries: {}, items });
+  await new ExactReviewQueue(
+    { storage },
+    { EXACT_REVIEW_RETRY_POLICY_EPOCH: "2", EXACT_REVIEW_QUEUE_MAX_CONCURRENT: "8" },
+  ).alarm();
+  const state = await storage.get("exact-review-queue");
+  const held = Object.values(state.items).filter(
+    (item: { parkedReason?: string }) => item.parkedReason === "scanner_refused",
+  );
+  // Capacity 8, one slot taken by the ready review: seven holds are released.
+  assert.equal(held.length, 18);
+});
+
 test("a command queued before scanner refusal cannot use the lease start as its cutoff", async () => {
   const f = await refused({
     successor: {

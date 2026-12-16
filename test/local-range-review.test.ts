@@ -1,3 +1,4 @@
+import { assertChildExited } from "./helpers/assert-child-exited.ts";
 import { renderReviewCommentFromReport } from "../dist/clawsweeper-report-comment-presentation.js";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -73,10 +74,12 @@ function spawnReview(
       env: options.env,
     },
   );
-  return spawnSync(invocation.command, invocation.args, {
+  const result = spawnSync(invocation.command, invocation.args, {
     ...options,
     windowsVerbatimArguments: invocation.windowsVerbatimArguments,
   });
+  assertChildExited(result);
+  return result;
 }
 
 function git(cwd: string, ...args: string[]): string {
@@ -370,10 +373,6 @@ function writeMetadataGit(harness: string): string {
     `import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 const args = process.argv.slice(2);
-if (!args.includes("--numstat") && !args.includes("--name-status")) {
-  const result = spawnSync(${JSON.stringify(realGit)}, args, { stdio: "inherit", env: process.env });
-  process.exit(result.status ?? 1);
-}
 const result = spawnSync(${JSON.stringify(realGit)}, args, { encoding: "utf8", env: process.env });
 if (result.status !== 0) process.exit(result.status ?? 1);
 let output = result.stdout;
@@ -414,9 +413,19 @@ if (args.includes("--name-status")) {
 process.stdout.write(output);
 `,
   );
-  writeFileSync(join(harness, "git"), `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`, {
-    mode: 0o755,
-  });
+  const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+  writeFileSync(
+    join(harness, "git"),
+    `#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    --numstat|--name-status) exec ${quote(process.execPath)} ${quote(script)} "$@" ;;
+  esac
+done
+exec ${quote(realGit)} "$@"
+`,
+    { mode: 0o755 },
+  );
   return modeFile;
 }
 
@@ -1004,7 +1013,7 @@ const captures = fs.existsSync(process.env.LOCAL_REVIEW_CAPTURE)
 captures.push({
   hasPreviousReview: prompt.includes('"previousClawSweeperReview"'),
   hasPriorFinding: prompt.includes(${JSON.stringify(priorFindingTitle)}),
-  previousReviewedSha: prompt.match(/"reviewedSha":\\s*"([0-9a-f]{40})"/)?.[1] ?? null,
+  previousReviewedSha: prompt.match(/"reviewedSha":\\s*"([^"]+)"/)?.[1] ?? null,
 });
 fs.writeFileSync(process.env.LOCAL_REVIEW_CAPTURE, JSON.stringify(captures));
 if (process.env.LOCAL_REVIEW_FAIL === "1") {
@@ -1526,12 +1535,20 @@ test("--local-range preserves native history and exports current preflight summa
     }>;
     assert.deepEqual(captures, [
       { hasPreviousReview: false, hasPriorFinding: false, previousReviewedSha: null },
-      { hasPreviousReview: true, hasPriorFinding: true, previousReviewedSha: firstHead },
-      { hasPreviousReview: true, hasPriorFinding: true, previousReviewedSha: firstHead },
+      {
+        hasPreviousReview: true,
+        hasPriorFinding: true,
+        previousReviewedSha: firstHead.slice(0, 12),
+      },
+      {
+        hasPreviousReview: true,
+        hasPriorFinding: true,
+        previousReviewedSha: firstHead.slice(0, 12),
+      },
       { hasPreviousReview: false, hasPriorFinding: false, previousReviewedSha: null },
       { hasPreviousReview: false, hasPriorFinding: false, previousReviewedSha: null },
     ]);
-    assert.doesNotMatch(JSON.stringify(captures[2]), new RegExp(failedHead));
+    assert.doesNotMatch(JSON.stringify(captures[2]), new RegExp(failedHead.slice(0, 12)));
     assert.doesNotMatch(readFileSync(historyPath, "utf8"), /Review history \(/);
     assert.equal(git(dir, "status", "--porcelain"), "");
   } finally {
