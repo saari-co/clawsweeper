@@ -92,6 +92,9 @@ const { nextPrRatingLabels } = await import(
 const { nextPrStatusLabels, prStatusLabelKindFromReport } = await import(
   pathToFileURL(join(source, "dist/clawsweeper-label-policy.js"))
 );
+const { readRequiredChecks } = await import(
+  pathToFileURL(join(source, "dist/github-commit-checks.js"))
+);
 const { createReviewedPrActivityCursorV2, reviewedPrActivityCursorV2Query } = await import(
   pathToFileURL(join(source, "dist/review-activity-cursor.js"))
 );
@@ -277,6 +280,7 @@ for (const kind of productHoldProof ? ["pull_request"] : ["issue", "pull_request
       proofReport({
         ...fields,
         reviewed_at: liveAt,
+        ...(productHoldProof ? { pull_head_sha: "c".repeat(40) } : {}),
         review_lease_owner: "github-run-previous-1",
       }),
       number,
@@ -352,6 +356,15 @@ for (const kind of productHoldProof ? ["pull_request"] : ["issue", "pull_request
     };
     writeFileSync(join(root, "items", number + ".md"), report);
     writeFileSync(join(root, "fixture.json"), JSON.stringify({ issue, pull, comments }));
+    let checksQuery;
+    readRequiredChecks(targetRepo, head, {
+      branch: pull.base.ref,
+      pullNumber: number,
+      read: () => [],
+      readGraphql: (query) => {
+        checksQuery = query;
+      },
+    });
     const trace = [];
     const server = createServer(async (req, res) => {
       let text = "";
@@ -370,7 +383,6 @@ for (const kind of productHoldProof ? ["pull_request"] : ["issue", "pull_request
       if (req.method === "POST" && path.endsWith("graphql")) {
         const payload = JSON.parse(text);
         const normalizeQuery = (value) => String(value).replace(/[\s,]+/g, "");
-        // Match the CLI's IssueByNumber read and the runtime's exact activity read.
         // Unknown operations must fail this peer rather than masquerade as reads.
         const issueQuery = `query IssueByNumber($owner: String!, $repo: String!, $number: Int!) {
           repository(owner: $owner, name: $repo) { hasIssuesEnabled
@@ -385,6 +397,16 @@ for (const kind of productHoldProof ? ["pull_request"] : ["issue", "pull_request
         }`;
         const activityQuery = reviewedPrActivityCursorV2Query(...targetRepo.split("/"), [number]);
         const isActivityQuery = normalizeQuery(payload.query) === normalizeQuery(activityQuery);
+        if (checksQuery && payload.query === checksQuery) {
+          const pullRequest = {
+            headRefOid: head,
+            baseRefOid: pull.base.sha,
+            baseRefName: pull.base.ref,
+            potentialMergeCommit: null,
+          };
+          const object = { oid: head, statusCheckRollup: null };
+          return send({ data: { repository: { pullRequest, object } } });
+        }
         if (
           ![issueQuery, activityQuery].some(
             (query) => normalizeQuery(query) === normalizeQuery(payload.query),
@@ -451,6 +473,7 @@ for (const kind of productHoldProof ? ["pull_request"] : ["issue", "pull_request
       }
       if (holdProof && req.method === "GET" && path === prefix + "/actions/runs")
         return send({ total_count: 0, workflow_runs: [] });
+      if (req.method === "GET" && path === prefix + "/rules/branches/main") return send([]);
       if (req.method === "GET" && path === prefix + "/commits/" + head + "/status")
         return send({ state: "pending", statuses: [], total_count: 0 });
       if (req.method === "GET" && path === prefix + "/commits/" + head + "/check-runs")
@@ -481,6 +504,9 @@ for (const kind of productHoldProof ? ["pull_request"] : ["issue", "pull_request
       if (match) {
         const index = comments.findIndex((comment) => comment.id === Number(match[1]));
         if (index >= 0 && req.method === "GET") return send(comments[index]);
+        // The stale replay's producer lease is already gone; owned cleanup ends here.
+        if (staleProof && index < 0 && Number(match[1]) === leaseId && req.method === "GET")
+          return send({ message: "Not Found" }, 404);
         if (index >= 0 && req.method === "PATCH") {
           const payload = JSON.parse(text);
           if (Number(match[1]) === 6161755396) {
@@ -689,15 +715,29 @@ for (const kind of productHoldProof ? ["pull_request"] : ["issue", "pull_request
         assert.equal(batchOutcome?.reasonCode, "unknown_failure");
       }
     } else if (holdProof) {
-      assert.equal(patches.length, 0);
+      const publishReview = productHoldProof && (variant === "candidate" || variant === "young-pr");
+      assert.equal(patches.length, publishReview ? 1 : 0, JSON.stringify(result));
       assert.ok(
         trace.every(
           (entry) =>
-            entry.method === "GET" || (entry.method === "POST" && entry.path.endsWith("graphql")),
+            entry.method === "GET" ||
+            (entry.method === "POST" && entry.path.endsWith("graphql")) ||
+            (publishReview && patches.includes(entry)) ||
+            (entry.method === "DELETE" && entry.path.endsWith("/issues/comments/" + leaseId)),
         ),
         JSON.stringify(trace),
       );
-      if (variant === "candidate" || variant === "young-pr") {
+      if (publishReview) {
+        assert.equal(code, 0, stderr + stdout);
+        assert.equal(actions[0]?.action, "kept_open");
+        assert.equal(batchOutcome?.disposition.guardedOpenAction, null);
+        assert.equal(batchOutcome?.disposition.routableSyncExpected, true);
+        assert.ok(
+          resultingBody.includes(`clawsweeper-verdict:needs-human item=${number} sha=${head}`),
+        );
+        assert.match(resultingBody, /Should a maintainer close this scope/);
+        assert.doesNotMatch(resultingBody, /closing this PR|clawsweeper-action:close-required/i);
+      } else if (variant === "candidate" || (productHoldProof && variant === "baseline")) {
         assert.equal(code, 0, stderr + stdout);
         assert.equal(actions[0]?.action, "kept_open");
         assert.equal(actions[0]?.guardedOpenStateVerified, true);
@@ -710,6 +750,10 @@ for (const kind of productHoldProof ? ["pull_request"] : ["issue", "pull_request
         assert.equal(actions[0]?.action, "skipped_changed_since_review");
         assert.equal(actions[0]?.closePolicyHoldVerified, undefined);
         assert.equal(batchOutcome?.disposition.requeueLatestExpected, true);
+        assert.ok(
+          comments.every((comment) => comment.id !== leaseId),
+          "the drifted publication must release its active review lease",
+        );
         if (variant === "changed-during-apply") {
           const mutationIndex = trace.findIndex((entry) => entry.sourceEditedDuringPolicy);
           assert.ok(mutationIndex >= 0);

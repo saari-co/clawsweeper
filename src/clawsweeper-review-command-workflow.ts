@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { DEFAULT_REVIEW_CODEX_TIMEOUT_MS } from "./clawsweeper-policy.js";
 import { localReviewCommand } from "./clawsweeper-local-composition.js";
 import { runPreparedReviewItem, writePreparedReviewReport } from "./clawsweeper-review-item.js";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
@@ -20,8 +21,10 @@ import { serializeReviewContext } from "./agent-input-scan-classifier.js";
 
 import type { Args } from "./clawsweeper-args.js";
 import { boolArg } from "./clawsweeper-args.js";
+import { localHistoryDisabled } from "./local-review-history.js";
 
 import { isMaintainerAuthorAssociation, labelNames } from "./clawsweeper-item-policy.js";
+import { hostedCodexProfile, LOCAL_CODEX_PROFILE } from "./codex-item-profile.js";
 import {
   isMaintainerRepositoryPermission,
   verifiedMaintainerAuthorAssociation,
@@ -42,7 +45,6 @@ import type {
   ReviewActionLedger,
 } from "./clawsweeper-types.js";
 import { PUBLIC_CODEX_MODEL } from "./codex-env.js";
-import { codexItemProfile } from "./codex-item-profile.js";
 import { UserFacingCommandError } from "./command.js";
 
 import { isReviewedPrActivityCursor } from "./review-activity-cursor.js";
@@ -83,7 +85,11 @@ import {
   writeReviewOutput,
 } from "./review-output-policy.js";
 import { asRecord, nonBlankStringOrUndefined } from "./value-coerce.js";
-import { frontMatterValue, replaceFrontMatterValue } from "./report-front-matter.js";
+import {
+  frontMatterField,
+  frontMatterValue,
+  replaceFrontMatterValue,
+} from "./report-front-matter.js";
 
 import type { CodexFailureLogKind } from "./clawsweeper-review-runtime.js";
 
@@ -116,16 +122,30 @@ export function withRunnerPreflightProvenance(markdown: string): string {
 
 export function localExactBootstrapReviewCommentBody(
   markdown: string,
-  item: Pick<Item, "repo" | "number">,
-  renderReviewCommentFromReport: (markdown: string, reason: "none") => string,
+  item: Pick<Item, "repo" | "number"> & Partial<Pick<Item, "kind">>,
+  renderReviewCommentFromReport: CreateReviewCommandWorkflowDependencies["renderReviewCommentFromReport"],
 ): string {
   if (
+    frontMatterField(markdown, "local_history").status !== "absent" ||
+    (item.kind && frontMatterValue(markdown, "type") !== item.kind) ||
+    frontMatterValue(markdown, "review_status") !== "complete" ||
     frontMatterValue(markdown, "repository")?.toLowerCase() !== item.repo.toLowerCase() ||
     frontMatterValue(markdown, "number") !== String(item.number)
   ) {
     return "";
   }
-  return renderReviewCommentFromReport(markdown, "none");
+  return renderReviewCommentFromReport(markdown, "none", { destination: "local-history" });
+}
+
+export function readLocalExactReviewHistory(
+  historyPath: string,
+  reportPath: string,
+  item: Pick<Item, "repo" | "number" | "kind">,
+  render: CreateReviewCommandWorkflowDependencies["renderReviewCommentFromReport"],
+): string {
+  const history = existsSync(historyPath) ? readFileSync(historyPath, "utf8") : "";
+  if (history.trim() || !existsSync(reportPath)) return history;
+  return localExactBootstrapReviewCommentBody(readFileSync(reportPath, "utf8"), item, render);
 }
 
 export function restoreVerifiedMaintainerAuthorAssociation(
@@ -276,6 +296,7 @@ export function createReviewCommandWorkflow(dependencies: CreateReviewCommandWor
       outputSelection,
       outputBudget,
       retainedReviewOutput,
+      localHistory,
       cleanupReviewOutput,
     } = preparation;
     const {
@@ -290,7 +311,13 @@ export function createReviewCommandWorkflow(dependencies: CreateReviewCommandWor
     const emitLocalOutput = (status: "completed" | "failed"): void => {
       if (!localOnly || outputEmitted) return;
       if (!localReviewOutputHasPayload(status, localOutputResults.length)) return;
-      emitReviewOutput(outputSelection, status, localOutputResults);
+      emitReviewOutput(
+        outputSelection,
+        status,
+        localOutputResults,
+        undefined,
+        localHistory?.statuses,
+      );
       outputEmitted = true;
     };
     let { git } = preparation;
@@ -559,7 +586,7 @@ export function createReviewCommandWorkflow(dependencies: CreateReviewCommandWor
               itemNumber: item.number,
               openclawDir: reviewOpenclawDir,
               preserveCodexAuth: localOnly,
-              timeoutMs,
+              timeoutMs: timeoutMs === 0 ? DEFAULT_REVIEW_CODEX_TIMEOUT_MS : timeoutMs,
             });
             cachePreflightState =
               !inspection.error && inspection.status === 0 ? "passed" : "failed";
@@ -582,8 +609,11 @@ export function createReviewCommandWorkflow(dependencies: CreateReviewCommandWor
           : undefined;
         // Recompute display from this observed raw pull on fresh and cached reports;
         // the annotation stays outside model context and review/cache decisions.
+        const historyDisabled = localOnly && localHistoryDisabled(args);
         const hostReport = (markdown: string): string => (localOnly ? withLocalPreflightSource : withHostedPreflightSource)(
-          publicationReport(markdown),
+          publicationReport(historyDisabled && outputSelection.retention !== "none"
+            ? replaceFrontMatterValue(markdown, "local_history", "disabled")
+            : markdown),
           item.kind === "pull_request"
             ? { repo: item.repo, number: item.number, pull: pullRequestPayload,
                 targetDir: openclawDir }
@@ -625,18 +655,12 @@ export function createReviewCommandWorkflow(dependencies: CreateReviewCommandWor
             continue;
           }
         }
-        let authorRepositoryPermission: string | null = null;
         const restoredMaintainerAssociation =
           !localOnly &&
-          restoreVerifiedMaintainerAuthorAssociation(item, (author) => {
-            authorRepositoryPermission = bulkFilerRepositoryPermission(
-              author,
-              bulkFilerRepositoryPermissionCache,
-            );
-            return authorRepositoryPermission;
-          });
-        // Plain write access selects priority service without granting maintainer policy.
-        const itemCodexProfile = codexItemProfile(item.authorAssociation, authorRepositoryPermission);
+          restoreVerifiedMaintainerAuthorAssociation(item, (author) =>
+            bulkFilerRepositoryPermission(author, bulkFilerRepositoryPermissionCache),
+          );
+        const itemCodexProfile = localOnly ? LOCAL_CODEX_PROFILE : hostedCodexProfile();
         const bulkFilerDetection =
           !localOnly && item.kind === "issue"
             ? detectBulkFiler({
@@ -660,28 +684,6 @@ export function createReviewCommandWorkflow(dependencies: CreateReviewCommandWor
         } else {
           console.error(
             `[review] ${new Date().toISOString()} shard=${shardIndex}/${shardCount} start #${item.number} (${completed + 1}/${candidates.length})`,
-          );
-        }
-        const itemLocalReviewHistoryPath = localOnly && outputSelection.retention === "debug"
-            ? localExactReviewHistoryPath(artifactDir, item.repo, item.number)
-            : null;
-        let previousLocalReviewCommentBody =
-          itemLocalReviewHistoryPath && existsSync(itemLocalReviewHistoryPath)
-            ? readFileSync(itemLocalReviewHistoryPath, "utf8")
-            : "";
-        if (
-          !previousLocalReviewCommentBody &&
-          localOnly &&
-          existsSync(join(artifactDir, reportFileName(item.repo, item.number)))
-        ) {
-          const bootstrapReport = readFileSync(
-            join(artifactDir, reportFileName(item.repo, item.number)),
-            "utf8",
-          );
-          previousLocalReviewCommentBody = localExactBootstrapReviewCommentBody(
-            bootstrapReport,
-            item,
-            renderReviewCommentFromReport,
           );
         }
         const existingPriorReview = existingReview(item, itemsDir);
@@ -1102,19 +1104,17 @@ export function createReviewCommandWorkflow(dependencies: CreateReviewCommandWor
             );
           }
         }
-        if (previousLocalReviewCommentBody) {
-          const previousLocalReview = extractClawSweeperReviewCommentBody(
-            previousLocalReviewCommentBody,
-          );
-          const hasCompletedLocalReview =
-            previousLocalReview.completedReviewCycles > 0 &&
-            /^[0-9a-f]{40}$/iu.test(previousLocalReview.reviewedSha ?? "");
-          if (hasCompletedLocalReview) {
-            context.previousClawSweeperReview = previousLocalReview;
-          } else {
-            previousLocalReviewCommentBody = "";
-          }
-        }
+        const itemLocalReviewHistoryPath = localOnly && !historyDisabled && outputSelection.retention === "debug"
+          ? localExactReviewHistoryPath(artifactDir, item.repo, item.number)
+          : null;
+        const history = localHistory?.load({
+          item,
+          context,
+          extract: extractClawSweeperReviewCommentBody,
+          debugBody: itemLocalReviewHistoryPath ? () => readLocalExactReviewHistory(
+            itemLocalReviewHistoryPath, join(artifactDir, reportFileName(item.repo, item.number)), item, renderReviewCommentFromReport,
+          ) : undefined,
+        });
         if (bulkFilerDetection.context) context.bulkFiler = bulkFilerDetection.context;
         const contextElapsedMs = Date.now() - contextStartedAt;
         const contextItemUpdatedAt = nonBlankStringOrUndefined(asRecord(context.issue).updatedAt);
@@ -1517,7 +1517,9 @@ export function createReviewCommandWorkflow(dependencies: CreateReviewCommandWor
             acquiredReviewLease,
             ...(exactTupleIdentity ? { exactTupleIdentity } : {}),
             itemLocalReviewHistoryPath,
-            previousLocalReviewCommentBody,
+            previousLocalReviewCommentBody: history?.historyBody ?? "",
+            stageHistory: history?.stage,
+            recoveredReview: history?.acceptedDebugBody,
             localRange: false,
             metadataBytes: itemOutputBudget.metadataBytes,
             writeOutputReport,
@@ -1747,7 +1749,10 @@ export function createReviewCommandWorkflow(dependencies: CreateReviewCommandWor
       });
     }
     if (finalizationError !== undefined) throw finalizationError;
-    if (reviewCompleted) emitLocalOutput("completed");
+    if (reviewCompleted) {
+      localHistory?.save();
+      emitLocalOutput("completed");
+    }
   }
 
   return { reviewCommand };

@@ -14,6 +14,7 @@ import type {
   LikelyOwner,
   MergeRiskOption,
   PublicBeforeMergeItem,
+  ReviewCommentRenderOptions,
   PullRequestReviewReadiness,
   RegressionAssessment,
   ReviewFinding,
@@ -319,7 +320,10 @@ function typedBlockerDetail(detail: string, fallback: string): string {
   return !text || /^(?:none|n\/a|not applicable)[.!]?$/i.test(text) ? fallback : detail;
 }
 
-export function pullRequestReviewReadinessFromReport(markdown: string): PullRequestReviewReadiness {
+export function pullRequestReviewReadinessFromReport(
+  markdown: string,
+  destination: ReviewCommentRenderOptions["destination"] = "publication",
+): PullRequestReviewReadiness {
   let headSha: string | null = null;
   try {
     const candidate = pullHeadShaFromReport(markdown);
@@ -386,14 +390,15 @@ export function pullRequestReviewReadinessFromReport(markdown: string): PullRequ
     }
     const number = frontMatterValue(markdown, "number") ?? "";
     block(
-      !/^[1-9]\d*$/.test(number) ||
-        !Number.isSafeInteger(Number(number)) ||
-        !headSha ||
+      !headSha ||
         parseIsoMs(frontMatterValue(markdown, "reviewed_at")) === null ||
-        !validReviewLeaseIdentity(
-          frontMatterValue(markdown, "review_lease_owner"),
-          frontMatterValue(markdown, "review_lease_comment_id"),
-        ),
+        (destination !== "local-history" &&
+          (!/^[1-9]\d*$/.test(number) ||
+            !Number.isSafeInteger(Number(number)) ||
+            !validReviewLeaseIdentity(
+              frontMatterValue(markdown, "review_lease_owner"),
+              frontMatterValue(markdown, "review_lease_comment_id"),
+            ))),
       "Bind the durable review identity",
       "Record the exact pull request, head, review time, and owned lease before publishing readiness.",
     );
@@ -587,7 +592,14 @@ function closeOutro(
   proposeDuplicateClose: boolean,
   notWorthMerging: boolean,
   actionTaken?: string,
+  kind?: ItemKind,
 ): string {
+  if (kind === "pull_request" && actionTaken === "skipped_same_author_pair") {
+    const nextStep = canonicalLinks.length
+      ? `Please continue the discussion in ${formatCanonicalLinks(canonicalLinks)}.`
+      : "If the review missed something, add the missing evidence here and ask for another review.";
+    return `ClawSweeper recommends closing this PR but left it open because your related issue was still open. ${nextStep}`;
+  }
   const outcome =
     actionTaken === "closed"
       ? "This item was closed."
@@ -819,6 +831,7 @@ function renderCloseComment(
     options.proposeDuplicateClose === true,
     options.notWorthMerging,
     options.actionTaken,
+    options.currentItem?.kind,
   );
   if (outro) lines.push("", outro);
   if (options.reviewLine) details.push("", options.reviewLine);
@@ -1092,8 +1105,9 @@ export const REVIEW_HISTORY_RENDER_SLOT = "CLAWSWEEPER_REVIEW_HISTORY_RENDER_SLO
 export function reviewHistoryForRender(
   markdown: string,
   previousReviewCommentBody: string | undefined,
+  destination: ReviewCommentRenderOptions["destination"] = "publication",
 ): ReviewHistoryLedger {
-  if (frontMatterValue(markdown, "type") !== "pull_request") {
+  if (destination !== "local-history" && frontMatterValue(markdown, "type") !== "pull_request") {
     return { cycles: [], totalCompletedCycles: 0 };
   }
   const body = previousReviewCommentBody ?? "";

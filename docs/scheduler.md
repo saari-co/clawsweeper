@@ -744,8 +744,14 @@ dispatch. The existing signed audit cursor stores remaining targets and
 outstanding run IDs after each dispatch and completion. The next invocation
 resumes that batch and drains the saved children before admitting another wave.
 Transient lookup errors retry twice with one- and two-second backoff. Audit
-dispatch requires available durable state; an unresolved dispatch receipt stays
-marked for operator investigation rather than freeing its slot. Run status is
+dispatch requires available durable state. When a dispatch receipt was lost, the
+next invocation lists manual `audit.yml` runs created since the receipt was
+recorded and matches the `Audit <owner>/<repo>` title on runs started by
+`github-actions[bot]`, so an operator's own audit never stands in for the fanout
+run. A matching run is adopted and drained; a complete listing without a match
+dispatches the target again. If the listing is unavailable, is longer than one
+page, or holds an active fanout run without a target title, the receipt stays
+unresolved and no slot is freed. Run status is
 read once per minute. Coverage inventory tokens are minted again after the waves,
 immediately before the trailing coverage summary. The fanout job
 allows four hours for the twelve-target batch; ordinary review/hot fanout keeps
@@ -1268,6 +1274,12 @@ pending deliveries; a newer push survives an old acknowledgement. The
 existing live apply guards remain the authority to retire a verdict or
 remove review labels.
 
+Scheduled comment sync selects only records that ordinary automation may
+publish. Records with a `publication_policy` (manual record-comment-only or
+scheduled stale-PR-only reviews) are left to their exact publication path:
+apply would skip them without examining them, so selecting one would hold the
+comment-sync cursor at that number on every run.
+
 Review publication requires the exact comment ID, a trusted author, and the
 complete intended body. If the write response cannot verify those facts, a
 fresh byte-preserving read verifies the target. This avoids the GitHub CLI's
@@ -1385,9 +1397,9 @@ uses one ordinary fetch, commit, and push.
 ## Audit
 
 Audit is target-read-only and runs separately from review and apply in
-`.github/workflows/audit.yml`. It refreshes `results/audit/<repo-slug>.json` and
-the README Audit Health table from live GitHub state. Scheduled audit currently
-covers:
+`.github/workflows/audit.yml`. It refreshes `results/audit/<repo-slug>.json`
+from live GitHub state; the state repository renders its dashboard from those
+files. Scheduled audit currently covers:
 
 - `openclaw/openclaw`: `7 */6 * * *`
 - `openclaw/clawhub`: `12 */6 * * *`
@@ -1402,7 +1414,9 @@ and apply remain in `sweep.yml`.
 gh workflow run audit.yml -f target_repo=openclaw/openclaw
 ```
 
-Audit runs retain the `Audit ClawSweeper state` title, the existing per-target
+Scheduled audit runs retain the `Audit ClawSweeper state` title. Manual and fanout
+dispatches are titled `Audit <owner>/<repo>` because fanout recovers a lost
+dispatch receipt from that title. Audit runs retain the existing per-target
 scheduled concurrency groups, and the run-scoped manual operator concurrency
 group. The hosted public-target admission gate remains in place.
 

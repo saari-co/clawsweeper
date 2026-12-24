@@ -1,5 +1,12 @@
-import { reviewFindingsForReviewer } from "../dist/review-history.js";
-import { previousReviewRating, previousReviewProofStatus } from "../dist/clawsweeper-markdown.js";
+import {
+  reviewFindingsForReviewer,
+  reviewHistoryCycleFromCommentBody,
+} from "../dist/review-history.js";
+import {
+  previousReviewRating,
+  previousReviewProofStatus,
+  previousReviewStatus,
+} from "../dist/clawsweeper-markdown.js";
 import { renderReviewCommentFromReport } from "../dist/clawsweeper-report-comment-presentation.js";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -26,6 +33,7 @@ import {
   item,
   prRatingReportSection,
   realBehaviorProofReportSection,
+  reviewFinding,
   reviewReportFrontMatter as reportFrontMatter,
   withMockGh,
   withReviewRecord,
@@ -196,6 +204,32 @@ test("a report without a typed next step fails closed; explicit none is ready", 
   assert.match(reviewAutomationMarkersFromReport(report), /clawsweeper-review-state:ready/);
   assert.doesNotMatch(before, /clawsweeper-verdict:pass/);
   assert.match(after, /clawsweeper-verdict:pass/);
+});
+
+test("a passing code review links failing required checks on the reviewed head only", () => {
+  const report = readyNextStepReport({ kind: "none", text: "" });
+  const headSha = "c".repeat(40);
+  const render = (sha: string, failed: boolean | null) =>
+    renderReviewCommentFromReport(report, "none", {
+      pullChecks: {
+        headSha: sha,
+        requiredChecks: { complete: true, attempts: [{ id: "status:gate", name: "gate", failed }] },
+      },
+    });
+  const red = render(headSha, true);
+  assert.match(red, /^Code review passed\./);
+  assert.ok(
+    markdownLinkDestinations(red.split("\n")[0]!).has(
+      "https://github.com/openclaw/openclaw/pull/123",
+    ),
+  );
+  assert.ok(isCodexReviewCommentBody(red));
+  assert.equal(previousReviewStatus(red), "passed.");
+  assert.equal(reviewHistoryCycleFromCommentBody(red)?.verdict, "passed.");
+  const clean = renderReviewCommentFromReport(report, "none");
+  assert.equal(red.slice(red.indexOf("\n")), clean.slice(clean.indexOf("\n")));
+  assert.equal(render("b".repeat(40), true), clean);
+  assert.equal(render(headSha, null), clean);
 });
 
 test("a required next step is one Before-merge item without a priority, whatever its wording", () => {
@@ -2628,6 +2662,24 @@ Full review comments:
     /<!-- clawsweeper-verdict:pass item=74453 sha=abc123def456abc123def456abc123def456abcd/,
   );
   assert.doesNotMatch(comment, /clawsweeper-verdict:needs-human/);
+});
+
+test("a skipped author budget close keeps the PR findings visible on sync", () => {
+  const reason = "author_pr_budget_exceeded";
+  const report = nextStepReport(
+    {
+      decision: "close",
+      closeReason: reason,
+      changeSummary: "",
+      summary: "ClawSweeper is closing this PR as one of the author's lowest-signal submissions.",
+      bestSolution: "Close this lowest-signal PR for now.",
+      reviewFindings: [reviewFinding({ title: "Keep unrelated databases open", priority: 1 })],
+    },
+    { decision: "close", close_reason: reason, action_taken: "skipped_maintainer_authored" },
+  );
+  const comment = renderReviewCommentFromReport(report, reason);
+  assert.match(publicSection(comment, "Before merge"), /Keep unrelated databases open/);
+  assert.doesNotMatch(comment, /is closing this PR|Close this lowest-signal PR|recommends closure/);
 });
 
 test("coverage-proof blocked PR reports do not emit repair pass verdicts", () => {

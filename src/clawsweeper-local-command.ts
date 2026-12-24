@@ -2,7 +2,7 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { boolArg, stringArg, type Args } from "./clawsweeper-args.js";
 import { agentInputScanFailureExitCode } from "./agent-input-scan.js";
-import { codexItemProfile } from "./codex-item-profile.js";
+import { LOCAL_CODEX_PROFILE } from "./codex-item-profile.js";
 import { UserFacingCommandError } from "./command.js";
 import {
   prepareReviewCommand,
@@ -68,6 +68,7 @@ export function runLocalRangeReview(args: Args, dependencies: LocalRangeCommandD
     outputBudget,
     retainedReviewOutput,
     localReviewHistoryPath,
+    localHistory,
     cleanupReviewOutput,
   } = preparation;
   if (!localRangeData) throw new UserFacingCommandError("Local review requires --local-range.");
@@ -95,7 +96,13 @@ export function runLocalRangeReview(args: Args, dependencies: LocalRangeCommandD
           decision: preflightDecision,
         })
       : undefined;
-    emitReviewOutput(outputSelection, status, localOutputResults, preflight);
+    emitReviewOutput(
+      outputSelection,
+      status,
+      localOutputResults,
+      preflight,
+      localHistory?.statuses,
+    );
     if (preflight?.block === null) process.exitCode = 1;
     outputEmitted = true;
   };
@@ -128,28 +135,20 @@ export function runLocalRangeReview(args: Args, dependencies: LocalRangeCommandD
       `[review] ${new Date().toISOString()} shard=${shardIndex}/${shardCount} start #${item.number} (1/1)`,
     );
     const contextStartedAt = Date.now();
-    const itemLocalReviewHistoryPath =
-      outputSelection.retention === "debug" ? localReviewHistoryPath : null;
-    let previousLocalReviewCommentBody =
-      itemLocalReviewHistoryPath && existsSync(itemLocalReviewHistoryPath)
-        ? readFileSync(itemLocalReviewHistoryPath, "utf8")
-        : "";
-    if (previousLocalReviewCommentBody) {
-      const previous = dependencies.extractClawSweeperReviewCommentBody(
-        previousLocalReviewCommentBody,
-      );
-      if (
-        previous.completedReviewCycles > 0 &&
-        /^[0-9a-f]{40}$/iu.test(previous.reviewedSha ?? "") &&
-        dependencies.localRangeHistoryApplies(
-          openclawDir,
-          previous.reviewedSha ?? null,
-          localRangeData.headSha,
-        )
-      ) {
-        context.previousClawSweeperReview = previous;
-      } else previousLocalReviewCommentBody = "";
-    }
+    const history = localHistory!.load({
+      item,
+      context,
+      extract: dependencies.extractClawSweeperReviewCommentBody,
+      range: {
+        baseSha: localRangeData.baseSha,
+        applies: (sha) =>
+          dependencies.localRangeHistoryApplies(openclawDir, sha, localRangeData.headSha),
+      },
+      debugBody: localReviewHistoryPath
+        ? () =>
+            existsSync(localReviewHistoryPath) ? readFileSync(localReviewHistoryPath, "utf8") : ""
+        : undefined,
+    });
     const codexWorkDir = join(artifactDir, "codex");
     const proofScratchDir = join(codexWorkDir, "proof-scratch", String(item.number));
     // Keep the native synthetic item's timestamp and identity before hashing.
@@ -180,7 +179,7 @@ export function runLocalRangeReview(args: Args, dependencies: LocalRangeCommandD
         itemOutputBudget,
         codexWorkDir,
         forcedLoginMethod,
-        itemCodexProfile: codexItemProfile(item.authorAssociation, null),
+        itemCodexProfile: LOCAL_CODEX_PROFILE,
         existingPriorReview: null,
         contextElapsedMs: Date.now() - contextStartedAt,
       },
@@ -200,8 +199,9 @@ export function runLocalRangeReview(args: Args, dependencies: LocalRangeCommandD
         contentDigest,
         reviewPolicy,
         structuralRecord: null,
-        itemLocalReviewHistoryPath,
-        previousLocalReviewCommentBody,
+        itemLocalReviewHistoryPath: localReviewHistoryPath,
+        previousLocalReviewCommentBody: history.historyBody,
+        stageHistory: history.stage,
         localRange: true,
         metadataBytes: itemOutputBudget.metadataBytes,
         writeOutputMetadata,
@@ -261,5 +261,8 @@ export function runLocalRangeReview(args: Args, dependencies: LocalRangeCommandD
     });
   }
   if (finalizationError !== undefined) throw finalizationError;
-  if (completed) emitLocalOutput("completed");
+  if (completed) {
+    localHistory?.save();
+    emitLocalOutput("completed");
+  }
 }

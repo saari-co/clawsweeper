@@ -1,4 +1,7 @@
 export type PrClassificationFailure =
+  | "label-capacity"
+  | "label-write-unknown"
+  | "workflow-error"
   | "source-limit"
   | "source-drift"
   | "snapshot-drift"
@@ -20,6 +23,8 @@ export class PrClassificationError extends Error {
   constructor(
     readonly diagnostic: PrClassificationFailure,
     readonly retryable = false,
+    readonly changedFields: readonly string[] = [],
+    readonly phase?: "setup" | "source" | "inference" | "publication",
   ) {
     super("PR classification failed: " + diagnostic);
     this.name = "PrClassificationError";

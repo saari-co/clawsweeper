@@ -1,3 +1,5 @@
+import { localHistoryDisabled, openLocalHistory } from "./local-review-history.js";
+import { agentRunner } from "./agent-runner.js";
 import { reviewBodyWithoutPreflight } from "./review-preflight-body.js";
 import { readPrAdmissionInput } from "./clawsweeper-pr-admission-input.js";
 import { existsSync, readFileSync, unlinkSync } from "node:fs";
@@ -100,9 +102,21 @@ export function prepareReviewCommand(args: Args, dependencies: PrepareReviewDepe
   }
 
   validateReviewPreflightArgs(args);
-  const profile = repoFromArgs(args);
   const localRange = boolArg(args.local_range);
   const localOnly = boolArg(args.local_only) || localRange;
+  const timeoutMs = numberArg(args.codex_timeout_ms, DEFAULT_REVIEW_CODEX_TIMEOUT_MS);
+  if (
+    timeoutMs === 0 &&
+    (args.codex_timeout_ms !== "0" ||
+      !localOnly ||
+      agentRunner() !== "codex" ||
+      !isExplicitReviewDispatch(args, true))
+  ) {
+    throw new UserFacingCommandError(
+      "--codex-timeout-ms 0 requires a local Codex review started manually.",
+    );
+  }
+  const profile = repoFromArgs(args);
   const outputSelection = reviewOutputSelection(args, {
     destinationFlag: "artifact_dir",
     hostedEvidenceRequired: !localOnly,
@@ -205,10 +219,9 @@ export function prepareReviewCommand(args: Args, dependencies: PrepareReviewDepe
     const model = stringArg(args.codex_model, DEFAULT_CODEX_MODEL);
     rejectRetiredCodexProfileArgs(
       args,
-      "item reviews; author association selects the fixed profile",
+      "item reviews; set the CLAWSWEEPER_REASONING_EFFORT and CLAWSWEEPER_SERVICE_TIER repository variables",
     );
     const sandboxMode = stringArg(args.codex_sandbox, "read-only");
-    const timeoutMs = numberArg(args.codex_timeout_ms, DEFAULT_REVIEW_CODEX_TIMEOUT_MS);
     const expectedSourceRevision = stringArg(args.expected_source_revision, "").trim();
     if (expectedSourceRevision && !/^[0-9a-f]{64}$/.test(expectedSourceRevision)) {
       throw new UserFacingCommandError(
@@ -238,7 +251,7 @@ export function prepareReviewCommand(args: Args, dependencies: PrepareReviewDepe
     ensureDir(artifactDir);
     const outputBudget = createReviewOutputBudget(artifactDir, outputSelection.retention);
     const localReviewHistoryPath =
-      outputSelection.retention !== "none" && localRangeData
+      outputSelection.retention === "debug" && !localHistoryDisabled(args) && localRangeData
         ? defaultLocalRangeHistoryPath(openclawDir, targetRepo(), localRangeData.baseSha)
         : null;
     if (localReviewHistoryPath) ensureDir(dirname(localReviewHistoryPath));
@@ -400,6 +413,12 @@ export function prepareReviewCommand(args: Args, dependencies: PrepareReviewDepe
       allowClosed,
       localRangeData,
       localReviewHistoryPath,
+      localHistory: localOnly
+        ? openLocalHistory(
+            args,
+            "mode" in checkout && checkout.mode === "managed" ? process.cwd() : openclawDir,
+          )
+        : null,
       coordinationHeldPath,
       shardIndex,
       shardCount,

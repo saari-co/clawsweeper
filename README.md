@@ -304,16 +304,15 @@ Review is proposal-only. It never closes items.
 - Each admitted item gets its own review workflow for the selected target.
 - The `CLAWSWEEPER_CODEX_AUTH_MODE` repository variable determines how hosted
   Codex reviews select a model. In `login` and `proxy` modes, the
-  `CLAWSWEEPER_MODEL` GitHub Actions secret sets the model. Both modes use
-  medium reasoning. In `clawrouter` mode, Codex uses a
+  `CLAWSWEEPER_MODEL` GitHub Actions secret sets the model. In
+  `clawrouter` mode, Codex uses a
   [private inference alias](docs/private-inference.md) instead.
-- Issues and pull requests authored by an OWNER, MEMBER, or
-  COLLABORATOR, or by anyone whose live repository permission is `write`,
-  `maintain`, or `admin`, use priority (fast) service; other items use standard
-  service. Write access alone does not make an item maintainer-authored for
-  close policy. Assist answers always use priority service because only
-  write-access maintainers can request them. Sweep planning and close-coverage
-  proofs use the configured ordinary-item defaults. Reviews have
+- Every hosted Codex run (reviews, assist answers, sweep planning, and
+  close-coverage proofs) uses one profile, whoever authored the item: high
+  reasoning on standard service by default. The `CLAWSWEEPER_REASONING_EFFORT`
+  and `CLAWSWEEPER_SERVICE_TIER` repository variables (for example `medium`,
+  `fast`) override it on the next run, without a deploy. Local reviews keep
+  medium reasoning. Reviews have
   a 10-minute per-item timeout.
 - Each item becomes a flat report under
   `records/<repo-slug>/items/<number>.md` with the decision, evidence,
@@ -554,8 +553,12 @@ publication, and queue lifecycle.
   the token in a URL, log it, or send it to a non-GitHub host. Without a token,
   use public endpoints and pre-fetched context. Read downloaded media through
   the local proof manifest. A blocked request is not evidence against a PR.
-  Setup must prove allowed HTTPS, denied unlisted HTTPS, and denied checkout
-  writes before reviews can publish. Offline local reviews retain their existing
+  On Linux the profile lets an allowlisted hostname resolve to a loopback
+  address, because hosted runners with the Actions egress proxy answer
+  `api.github.com` with a local forwarder; loopback and private IP literals and
+  unlisted names stay blocked, and macOS keeps the stricter default.
+  Setup must prove allowed HTTPS, denied unlisted HTTPS, an unreachable host
+  loopback listener, and denied checkout writes before reviews can publish. Offline local reviews retain their existing
   network restriction. The `review-network-smoke` PR CI job proves the same
   enforcement on Ubuntu without secrets. Capability text follows the active
   runner: OpenClaw uses gateway network execution without the Codex proxy or
@@ -630,10 +633,15 @@ model request. It does not prove model access or review readiness. Omit
 `--diagnostics` to also run the existing model smoke test, which consumes model
 usage.
 
+For a manual Codex review with `--local-only` or `--local-range`, pass
+`--codex-timeout-ms 0` to let the reviewer run until it finishes or you stop it
+with Ctrl+C. This removes the model execution deadline, not the checks on input,
+checkout or output. Hosted and scheduled reviews keep their time limits.
+
 `review` is the single issue/PR review command. `--local-only` makes it an
 advisory local run: it skips the review-start placeholder comment, defaults the
 Codex service tier to `fast` for local CLI compatibility, and preserves local
-Codex auth. Persistent output is opt-in. The default `--output-retention none`
+Codex auth. Persistent output is opt-in. The default output mode (`none`)
 uses private run-owned scratch, prints the result, and removes scratch after
 ordinary completion or a caught failure. Operating-system termination keeps its
 default behavior so cancellation is not delayed by synchronous review work; an
@@ -722,11 +730,59 @@ This mode withholds GitHub token variables, points `gh` at an empty config
 directory inside private run scratch, disables Codex web search, skips host-side
 URL/media preprocessing, and makes no GitHub reads or writes. It is not
 air-gapped: the Codex model invocation still uses its configured network
-service. Debug local reviews preserve the latest local result in the same
-bounded review-history format used by hosted review. The next debug run receives
-the previous findings and dispositions so it can verify fixes and avoid
-re-raising resolved findings. Summary retention keeps only the current reports.
-In debug mode, exact-item history stays in the selected artifact directory.
+service.
+
+To keep local follow-up context without retaining reports or debug artifacts,
+pass `--local-history` once on a local review. After a completed review, later
+local reviews in that worktree automatically load and update compatible history,
+including ordinary text, `--result-format json`, summary and debug runs. Explicit
+`--output-retention none` or `--no-local-history` skips all local history reads
+and updates for that invocation, even if previously enabled. This does not
+remove existing files or suppress the GitHub discussion on an exact-item review.
+
+The separate private `clawsweeper-local-history.json` file under
+`git rev-parse --absolute-git-dir` holds up to eight recent scopes (512 KiB total),
+with at most eight cycles each: reviewed SHA, time, verdict, cycle count and up to
+six finding titles per cycle. Titles can contain sensitive text. No finding bodies,
+reports, prompts or logs are saved there. Delete that file to clear history and
+disable automatic reuse. Ranges match by repository, resolved merge base and
+ancestry. Overlapping compact saves keep both ancestor and descendant reviews
+even when the ancestor finishes last. Each range prompt sees only cycles at
+its pinned head or its ancestors. Exact reviews match repository, item type and number; managed temporary
+PR checkouts use the invocation worktree for storage. Outside a Git worktree this
+store is unavailable. Failed runs do not advance it. Debug follow-ups combine
+compatible cycles from both stores and prefer the detailed debug review for
+the same completion. A legacy issue comment without a reviewed SHA cannot
+replace the previous GitHub review. New issue debug comments identify the
+reviewed main commit and time. When exact-item debug history is missing or
+empty, a matching completed report can supply context. Before a failed retry
+replaces that report, its completed review is preserved in debug history.
+The failed attempt does not become a review cycle. Reports saved with
+`--no-local-history` are marked `local_history: disabled` and cannot seed a
+later review. Older reports have no opt-out marker; move any that should not
+be reused out of the debug directory.
+
+On Windows, compact history is unavailable: the CLI cannot verify owner-only
+access from POSIX file modes. It does not read or update a previous compact file
+there. Secure or remove any existing copy, or use a private POSIX checkout.
+Explicit debug output remains separate and can contain sensitive information.
+On POSIX, the ledger must be an owner-only regular file. For an invalid ledger,
+restore private permissions or back it up securely and move it aside before
+retrying with `--local-history`. A short exclusive lock
+lets overlapping reviews append to the latest compatible history without losing
+another writer's cycle or replacing other scopes. If saving fails, the current review result
+is still available. Retry from a writable private checkout. If a lock persists
+after an interrupted save, confirm no reviews are running before removing the
+adjacent `clawsweeper-local-history.json.lock` file.
+
+Look for `local-history=` on stderr or `reports[].local_history` in JSON:
+`loaded`, `not_enabled`, `disabled`, `no_match`, `unrelated`, `invalid` or
+`unavailable`. Loading history does not establish that a finding was resolved.
+Summary output still keeps only the current reports in the destination.
+Debug retains its detailed history separately unless opted out. A debug run
+selects the newest compatible completed review across both stores. This lets a
+branch recover its earlier findings after a sibling review or a failed compact save. Exact-item
+debug history stays in the selected artifact directory.
 Committed-range debug history stays under `.git/clawsweeper/reviews/` and is reused
 only for the same target repository and resolved base when its reviewed commit
 is an ancestor of the current `HEAD`; changing the base or switching to an
@@ -734,8 +790,8 @@ unrelated branch starts a fresh history.
 
 Summary/debug reports use a unique
 `.git/clawsweeper/reviews/local-range-<time>-<pid>/` directory unless
-`--artifact-dir` overrides it. Default no-retention runs leave no persistent
-ClawSweeper review directory.
+`--artifact-dir` overrides it. Without an opt-in, default runs leave no persistent
+ClawSweeper review directory or history file.
 
 When output is retained at the default local artifact destination, read the
 report at `artifacts/local-review-<number>/<number>.md`. Key fields are
