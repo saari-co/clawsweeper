@@ -31,6 +31,9 @@ import {
   reviewVersionMarkerFromReport,
 } from "./clawsweeper-review-comment-automation.js";
 import { targetProfile } from "./repository-profiles.js";
+import { CODE_PASS_WITH_FAILED_CHECKS } from "./clawsweeper-markdown.js";
+import { repoUrl } from "./clawsweeper-links.js";
+import { requiredCheckSummary } from "./github-commit-checks.js";
 import {
   appendHeadingSection,
   appendPublicSection,
@@ -50,6 +53,7 @@ import {
   reviewWorkflowSummaryLine,
 } from "./clawsweeper-report-comment-helpers.js";
 import { frontMatterValue } from "./report-front-matter.js";
+import { markerAttributeValue } from "./clawsweeper-review-comment-identity.js";
 import {
   agentsPolicyStatusLine,
   collapsedDetailsBlock,
@@ -261,12 +265,19 @@ function renderKeepOpenCommentFromReport(
   ]
     .filter((line): line is string => Boolean(line))
     .join("\n\n");
-  const summary = reviewDecision.summary;
+  // Budget promotion replaces the summary and solution with closure instructions.
+  const budgetReview = reviewDecision.closeReason === "author_pr_budget_exceeded";
+  const omitSummary =
+    budgetReview ||
+    (proofPolicy.assessment.status === "not_applicable" &&
+      frontMatterValue(markdown, "author_association") &&
+      (scoreProof.status !== "not_applicable" || scoreProof.needsContributorAction));
+  const summary = omitSummary ? "" : reviewDecision.summary;
   const changeSummary = reviewDecision.changeSummary;
   const systemContext = neutralizeOwnedSectionSpoofing(reviewDecision.systemContext);
   const architectureDiagram = sanitizeArchitectureDiagram(reviewDecision.architectureDiagram);
   const rejected = isPullRequest && reviewDecision.productReview.worthIt === "no";
-  const bestSolution = rejected ? "" : reviewDecision.bestSolution;
+  const bestSolution = rejected || budgetReview ? "" : reviewDecision.bestSolution;
   const reproductionAssessment = reviewDecision.reproductionAssessment;
   const solutionAssessment = reviewDecision.solutionAssessment;
   const risks = reviewDecision.risks;
@@ -309,6 +320,11 @@ function renderKeepOpenCommentFromReport(
   const reviewDetails: string[] = [];
   const labelDetails: string[] = [];
   const evidenceDetails: string[] = [];
+  const requiredCheckFailed =
+    reviewReadiness?.state === "ready" &&
+    requiredCheckSummary(options.pullChecks, reviewReadiness.headSha ?? "").blockers.some(
+      (check) => check.failed === true,
+    );
   const verdictLine = reviewFailed
     ? "ClawSweeper review: did not complete due to Codex infrastructure failure."
     : reviewReadiness?.state === "blocked"
@@ -319,12 +335,18 @@ function renderKeepOpenCommentFromReport(
         ? "Codex review: needs changes before merge."
         : reviewReadiness?.state === "awaiting-maintainer"
           ? "Codex review: ready, awaiting a maintainer decision."
-          : reviewReadiness?.state === "ready" && reviewDecision.decision === "keep_open"
-            ? "Codex review: passed."
-            : isPullRequest
-              ? "Codex review: needs maintainer review before merge."
-              : "Codex review: this still needs some work.";
-  const reviewHistory = reviewHistoryForRender(markdown, options.previousReviewCommentBody);
+          : requiredCheckFailed
+            ? `${CODE_PASS_WITH_FAILED_CHECKS}(${repoUrl(`/pull/${frontMatterValue(markdown, "number")}`)}).`
+            : reviewReadiness?.state === "ready" && reviewDecision.decision === "keep_open"
+              ? "Codex review: passed."
+              : isPullRequest
+                ? "Codex review: needs maintainer review before merge."
+                : "Codex review: this still needs some work.";
+  const reviewHistory = reviewHistoryForRender(
+    markdown,
+    options.previousReviewCommentBody,
+    options.destination,
+  );
   const revision = reviewHistory.totalCompletedCycles + 1;
   const lines = [verdictLine, ""];
   const prSurface = renderOpenClawPrSurfaceFromReport(markdown);
@@ -433,7 +455,7 @@ function renderKeepOpenCommentFromReport(
   }
   const reviewLine = closeReviewLineFromReport(markdown, profile);
   if (reviewLine) reviewDetails.push(...(reviewDetails.length ? [""] : []), reviewLine);
-  const reviewHistoryBlock = renderReviewHistorySection(reviewHistory);
+  const reviewHistoryBlock = renderReviewHistorySection(reviewHistory, options.destination);
 
   if (isPullRequest) {
     if (!reviewReadiness) {
@@ -452,7 +474,7 @@ function renderKeepOpenCommentFromReport(
         ? publicFailedReviewReadinessBlock(markdown)
         : publicMergeReadinessBlock(
             reviewReadiness.state,
-            summaryLine,
+            omitSummary ? "" : summaryLine,
             beforeMergeItems.length,
             Boolean(decisionPacketBlock),
             pullHeadShaFromReport(markdown) ?? "",
@@ -563,6 +585,7 @@ function renderKeepOpenCommentFromReport(
     const evidenceDetailsBlock = collapsedDetailsBlock("Evidence reviewed", evidenceDetails);
     if (evidenceDetailsBlock) lines.push("", evidenceDetailsBlock);
     lines.push("", ...reviewWorkflowCallout());
+    if (reviewHistoryBlock) lines.push("", REVIEW_HISTORY_RENDER_SLOT);
   }
   const freshness = reviewFreshnessText(markdown, revision);
   if (freshness) lines.push("", freshness);
@@ -610,7 +633,7 @@ export function renderReviewCommentFromReport(
   const decision = reviewDecision.decision;
   const reviewReadiness =
     frontMatterValue(markdown, "type") === "pull_request"
-      ? pullRequestReviewReadinessFromReport(markdown)
+      ? pullRequestReviewReadinessFromReport(markdown, options.destination)
       : undefined;
   if (reviewReadiness?.normalizationFailed) {
     const reviewedHead = reviewReadiness.headSha
@@ -638,17 +661,23 @@ export function renderReviewCommentFromReport(
       : reviewAutomationMarkersFromReport(markdown, reviewReadiness);
     return [body, markers, reviewVersionMarkerFromReport(markdown)].filter(Boolean).join("\n\n");
   }
-  const requiresMaintainerDecision = reviewDecision.maintainerDecision?.required === true;
+  const action = frontMatterValue(markdown, "action_taken");
+  const showCloseComment =
+    reason === "author_pr_budget_exceeded"
+      ? action === "proposed_close" || action === "closed"
+      : !reviewDecision.maintainerDecision?.required || reason === "unsponsored_feature_request";
   const body =
-    decision === "close" &&
-    reason !== "none" &&
-    (!requiresMaintainerDecision ||
-      reason === "unsponsored_feature_request" ||
-      reason === "author_pr_budget_exceeded")
+    decision === "close" && reason !== "none" && showCloseComment
       ? renderCloseCommentFromReport(markdown, reason, targetProfile(), {
           proposeDuplicateClose: true,
         })
       : renderKeepOpenCommentFromReport(markdown, options, reviewReadiness);
+  if (options.destination === "local-history") {
+    // History needs the reviewed revision and time, without a hosted automation verdict.
+    const sha = reviewReadiness ? reviewReadiness.headSha : frontMatterValue(markdown, "main_sha");
+    const reviewedAt = markerAttributeValue(frontMatterValue(markdown, "reviewed_at") ?? "");
+    return `${body.trimEnd()}\n\n<!-- clawsweeper-verdict:local sha=${markerAttributeValue(sha ?? "unknown")} reviewed_at=${reviewedAt} -->`;
+  }
   const markers = options.suppressAutomationMarkers
     ? ""
     : reviewAutomationMarkersFromReport(markdown, reviewReadiness);

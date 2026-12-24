@@ -38,7 +38,7 @@ import { legacyCommandCommentId } from "../src/repair/command-ack-convergence.ts
 import { commandAckMarker } from "../src/repair/markers.ts";
 import { directReReviewIntake } from "../src/repair/direct-re-review-admission.ts";
 import { reviewCommandAccess } from "../src/repair/comment-router/admission.ts";
-import { isExactReviewCloseGuardLabel } from "../src/repair/exact-review-guard-labels.ts";
+import { closeGuardRemovalRequestsReview } from "../src/repair/exact-review-guard-labels.ts";
 import { sha256Hex } from "./exact-review-direct-publication.ts";
 import { exactReviewSourceRevisionMaterial } from "./exact-review-source-revision.ts";
 import {
@@ -235,6 +235,7 @@ type GithubWebhookBasePayload = {
   readonly repository?: GithubWebhookRepositoryPayload | null;
   readonly installation?: GithubWebhookInstallationPayload | null;
   readonly label?: GithubWebhookLabelPayload | null;
+  readonly sender?: { readonly login?: unknown } | null;
 };
 type GithubIssueCommentWebhookPayload = GithubWebhookBasePayload & {
   readonly comment?: GithubWebhookCommentPayload | null;
@@ -4439,7 +4440,7 @@ function classifyGithubItemWebhook({
     }
     if (
       !CLAWSWEEPER_ISSUE_ITEM_ACTIONS.has(action) ||
-      (action === "unlabeled" && !isCloseGuardLabel(payload.label))
+      (action === "unlabeled" && !isReviewRequestingLabelRemoval(payload))
     ) {
       return { accepted: true, type: "activity", sourceEvent: "issues", sourceAction: action };
     }
@@ -4473,7 +4474,7 @@ function classifyGithubItemWebhook({
     }
     if (
       !CLAWSWEEPER_PULL_ITEM_ACTIONS.has(action) ||
-      (action === "unlabeled" && !isCloseGuardLabel(payload.label))
+      (action === "unlabeled" && !isReviewRequestingLabelRemoval(payload))
     ) {
       return {
         accepted: true,
@@ -4623,11 +4624,12 @@ async function exactReviewPullRequestIngress({
   } satisfies ExactReviewIngress;
 }
 
-function isCloseGuardLabel(value) {
-  const label = String(objectValue(value).name || "")
-    .trim()
-    .toLowerCase();
-  return isExactReviewCloseGuardLabel(label);
+function isReviewRequestingLabelRemoval(payload: GithubWebhookBasePayload) {
+  // Webhook senders use the REST login. A bare "clawsweeper" is a user account.
+  return closeGuardRemovalRequestsReview(
+    objectValue(payload.label).name,
+    CLAWSWEEPER_APP_BOT_LOGINS.has(normalizedLogin(objectValue(payload.sender).login)),
+  );
 }
 
 function isEligibleGithubWebhookRepository(repo, hostedTargetEligible = false) {

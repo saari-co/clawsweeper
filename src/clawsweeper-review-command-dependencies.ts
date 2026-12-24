@@ -22,6 +22,7 @@ import type {
   PreviousClawSweeperReview,
   ReviewActionLedger,
   ReviewCheckout,
+  ReviewCommentRenderOptions,
   ReviewGitInfoOptions,
   ReviewPromptBuild,
   ReviewPromptRuntimeHints,
@@ -267,7 +268,7 @@ export interface CreateReviewCommandWorkflowDependencies {
   renderReviewCommentFromReport: (
     markdown: string,
     reason: "none",
-    options?: { previousReviewCommentBody?: string },
+    options?: ReviewCommentRenderOptions,
   ) => string;
   repoFromArgs: (args: Args) => RepositoryProfile;
   reportFileName: (repo: string, number: number) => string;
@@ -325,7 +326,7 @@ export interface CreateReviewCommandWorkflowDependencies {
     serviceTier: string;
     forcedLoginMethod?: string;
     preserveCodexAuth?: boolean;
-    timeoutMs: number;
+    timeoutMs: number | null;
     workDir: string;
     additionalPrompt?: string;
     proofScratchDir?: string;

@@ -122,7 +122,9 @@ review untouched and falls back to a separate placeholder.
 Apply publication retains the adopted in-place marker on the completed review
 until all label and close mutations finish. This also applies to a bounded
 publication-failure notice. Owned cleanup removes only the status and marker,
-never the previous or newly published review. Normalized comment comparisons
+never the previous or newly published review. A publication that withholds its
+verdict because the source changed also releases its own lease, so the requeued
+review does not wait for that lease to expire. Normalized comment comparisons
 ignore that temporary status; durable report hashes describe the completed body.
 Command-triggered exact reviews rewrite their
 existing command acknowledgement and use the durable queue claim directly, without
@@ -228,13 +230,18 @@ Automatically received pull requests keep their lightweight
 confirms receipt, so it stays accurate when a requested review posts its own
 verdict. A status edit also replaces the old opening promise on existing receipts.
 The queue finalizes a completed requested review by refreshing
-the original receipt if it still shows a hold that predates the request and
-the PR head matches the reviewed revision. This runs on both direct delivery
+the original receipt if a hold, start or interruption predates the request
+and the PR head matches the reviewed revision. This runs on both direct delivery
 and publisher recovery. The receipt edit finishes before the queue dispatches
 another automatic writer. A writer that already has a lease takes precedence.
 Source drift, a newer notice, or missing revision
 evidence leaves the receipt alone. A missing or locked original receipt does
 not prevent the command acknowledgement.
+
+Apply reserves cleanup time before posting and records the new comment ID
+before checking ownership. If that check runs out of time, apply can still
+verify and remove its own comment. If the permission check times out after
+publication, apply checks ownership and permission again before retrying.
 
 When a deterministic input refusal (any non-retryable agent-input scan reason,
 or `source_incompatible`) stops an automatic review, ClawSweeper edits that exact trusted-bot
@@ -250,6 +257,10 @@ or its generation-complete notice with “review superseded” before dispatchin
 successor. Delivery can retry while the supersession audit is retained. A newer
 owner that takes the receipt’s status fence takes precedence. A late callback
 from the old run cannot edit it.
+When an automatic attempt fails or defers without a hold, the workflow replaces
+only its own start section with an interruption notice. An ordinary timeout goes
+back to the queue for a limited number of automatic retries. If no verdict
+appears, the author can request another review.
 A superseded publication handoff releases the producer’s temporary banner or
 removes its status from an existing verdict. An ordinary queued handoff expires
 the matching lease and retains its marker for publication. When the automatic
@@ -307,14 +318,19 @@ Codex review: needs real behavior proof before merge.
 PR comments use a verdict-first shape. The visible part answers "should this
 merge, and why not yet" in this order:
 
-1. The verdict line (`Codex review: ...`).
+1. The verdict line. When a passing review has a failing required check on
+   the reviewed head, it says `Code review passed.` and links to the PR
+   conversation. Its status summary includes check runs and commit statuses.
+   The checklist, labels and automation stay unchanged.
 2. `## What this changes` comes from the typed `changeSummary` field and
    should define unfamiliar subsystem terms briefly and explain the effect in
    plain language. When the typed `changeExample` has a scenario, before,
    and after, an `Example:` block shows that concrete case under the summary.
 3. `## Merge readiness` leads with one dynamic plain-language outcome, the
    number of real items remaining, a short bottom line, priority, the reviewed
-   head, and an owner-decision pointer only when a decision packet exists. A PR
+   head, and an owner-decision pointer only when a decision packet exists.
+   When author policy waives a proof gap, the comment omits the reviewer's
+   bottom line because it can still ask for that proof. A PR
    whose only open hold is that decision reads
    `⏳ Ready, awaiting maintainer decision` with no remaining items: the
    decision is the owner's work, not a defect in the PR.
@@ -848,8 +864,9 @@ the published rank-up moves and vision evidence come from the structured
 decision rather than from quoted prose.
 
 Automerge and autofix state belongs in the command/status comment and hidden
-markers, not in the public review section headings. A clean opted-in PR should
-still read as `Codex review: passed.` in the durable review comment.
+markers, not in the public review section headings. A clean opted-in PR
+without a reported required failure still reads as `Codex review: passed.`
+in the durable review comment.
 
 Issues use `**Next step**` instead of the PR-specific `**Next step before
 merge**` heading. Non-PR comments are never repair triggers.

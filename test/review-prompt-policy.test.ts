@@ -41,6 +41,20 @@ import {
   mediaFixtureUrls,
 } from "./primary-body-fixture.ts";
 
+test("PR review enforces zero-breakage upgrades and forward migration continuity", () => {
+  const prompt = reviewPrompt("pull_request");
+  assert.match(prompt, /prioritize zero-breakage upgrades and upgrade continuity/);
+  assert.match(
+    prompt,
+    /introduces, changes, removes, narrows or reinterprets defaults, routing, schemas or persisted config, session, database, CLI or model options or values/,
+  );
+  assert.match(prompt, /automatic forward migration of existing config or database state/);
+  assert.match(
+    prompt,
+    /avoiding crashes or falling back to a different default does not prove upgrade continuity/,
+  );
+});
+
 test("PR review scopes upgrade proof to changes in stored data or its format", () => {
   const prompt = reviewPrompt("pull_request");
   assert.match(prompt, /Use `not_applicable` for ordinary writes under the existing contract/);
@@ -199,6 +213,7 @@ test("generated shared-channel review prompt preserves scoped policy and real fa
 
   assert.match(runtimePrompt, /"filename": "src\/channels\/draft-stream-loop\.ts"/);
   assert.match(runtimePrompt, /grammY HTTP client produced a recorded 429 older → 200 newest/);
+  assert.match(runtimePrompt, /Never mention or point to cuts in `prRating`, `reviewMetrics`/);
   assert.doesNotMatch(runtimePrompt, /extensions\/telegram\/AGENTS\.md/);
 });
 

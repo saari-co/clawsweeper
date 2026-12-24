@@ -9,6 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join, relative, resolve } from "node:path";
+import { isRangeAncestor } from "./clawsweeper-review-io.js";
 import {
   agentRunner,
   reviewNetworkCapability,
@@ -25,6 +26,7 @@ import { stringArg, type Args } from "./clawsweeper-args.js";
 import { closeReasonItemKindError } from "./clawsweeper-close-reasons.js";
 import {
   CLASSIFICATION_RUBRIC,
+  DEFAULT_REVIEW_CODEX_TIMEOUT_MS,
   MODEL_DECISION_DEFAULTS,
   modelReviewLabelApplies,
 } from "./clawsweeper-policy.js";
@@ -198,13 +200,7 @@ export function createReviewCoreRuntime({
     reviewedSha: string | null,
     headSha: string,
   ): boolean {
-    if (!reviewedSha || !/^[0-9a-f]{40}$/i.test(reviewedSha)) return false;
-    try {
-      run("git", ["merge-base", "--is-ancestor", reviewedSha, headSha], { cwd: targetDir });
-      return true;
-    } catch {
-      return false;
-    }
+    return isRangeAncestor(targetDir, reviewedSha, headSha, run);
   }
 
   function displayPath(path: string): string {
@@ -907,7 +903,7 @@ ${exactTuple}${extra}
     serviceTier: string;
     forcedLoginMethod?: string;
     preserveCodexAuth?: boolean;
-    timeoutMs: number;
+    timeoutMs: number | null;
     workDir: string;
     additionalPrompt?: string;
     proofScratchDir?: string;
@@ -925,6 +921,8 @@ ${exactTuple}${extra}
       throw new UserFacingCommandError("Review result output requires a positive byte limit.");
     }
     const startedAt = Date.now();
+    const remainingBudget = () =>
+      options.timeoutMs === null ? null : options.timeoutMs - (Date.now() - startedAt);
     prepareOpenClawCodexSourceForReview({
       targetRepo: options.item.repo,
       reviewDir: options.openclawDir,
@@ -984,7 +982,7 @@ ${exactTuple}${extra}
       initialPrompt: prompt,
       itemNumber: options.item.number,
       openclawDir: options.openclawDir,
-      timeoutMs: options.timeoutMs - (Date.now() - startedAt),
+      timeoutMs: remainingBudget() ?? DEFAULT_REVIEW_CODEX_TIMEOUT_MS,
       ...(options.preserveCodexAuth === undefined
         ? {}
         : { preserveCodexAuth: options.preserveCodexAuth }),
@@ -1021,8 +1019,8 @@ ${exactTuple}${extra}
     }
     if (options.serviceTier) codexConfig.unshift(`service_tier="${options.serviceTier}"`);
     if (options.extraCodexConfig) codexConfig.push(...options.extraCodexConfig);
-    const remainingMs = options.timeoutMs - (Date.now() - startedAt);
-    if (remainingMs <= 0) {
+    const remainingMs = remainingBudget();
+    if (remainingMs !== null && remainingMs <= 0) {
       throw new CodexReviewError({
         message: `Codex review timed out for #${options.item.number} after ${options.timeoutMs}ms.`,
         status: null,

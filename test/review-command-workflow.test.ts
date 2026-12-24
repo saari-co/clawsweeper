@@ -49,6 +49,7 @@ import { parseArgs } from "../dist/clawsweeper-args.js";
 import {
   createReviewCommandWorkflow,
   localExactBootstrapReviewCommentBody,
+  readLocalExactReviewHistory,
   withRunnerPreflightProvenance,
 } from "../dist/clawsweeper-review-command-workflow.js";
 import {
@@ -164,6 +165,32 @@ test("exact local bootstrap rejects a same-number report from another repository
   assert.equal(renderCalls, 1);
 });
 
+test("exact debug history falls back to matching reports but never to opted-out results", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "exact-history-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const item = { repo: "example/tool", number: 17, kind: "pull_request" };
+  const history = join(root, "history.md");
+  const report = join(root, "17.md");
+  const load = () => readLocalExactReviewHistory(history, report, item, () => "from report");
+  const legacy =
+    "---\nrepository: example/tool\nnumber: 17\ntype: pull_request\nreview_status: complete\n---\n";
+  assert.equal(load(), "");
+  writeFileSync(report, legacy);
+  assert.equal(load(), "from report");
+  writeFileSync(history, "");
+  assert.equal(load(), "from report");
+  for (const rejected of [
+    legacy.replace("complete", "failed"),
+    legacy.replace("pull_request", "issue"),
+    legacy.replace("number:", "local_history: disabled\nnumber:"),
+  ]) {
+    writeFileSync(report, rejected);
+    assert.equal(load(), "");
+  }
+  writeFileSync(history, "earlier allowed review");
+  assert.equal(load(), "earlier allowed review");
+});
+
 test("cache preflight promotes legacy carried reports to runner-owned provenance", () => {
   const legacy = "---\nreview_status: complete\nlocal_checkout_access: unverified\n---\nLegacy";
 
@@ -211,6 +238,7 @@ const scheduledScenarios = [
   "changed-pr-partial-json-incomplete-source",
   "changed-pr-partial-json-generic",
   "content-clean",
+  "content-local-untimed",
   "content-held",
   "content-target-drift",
   "content-target-drift-expired",
@@ -232,6 +260,8 @@ function testScheduledCacheScenario(
   outputCase?: OutputBudgetCase,
   preflightCase?: {
     local: boolean;
+    noLocalHistory?: boolean;
+    fallback?: "missing" | "empty" | "existing" | "opted-out";
     missing?: boolean;
     metadata?: boolean;
     stale?: boolean;
@@ -280,6 +310,7 @@ function testScheduledCacheScenario(
       cacheRecovery ||
       publicationCacheMiss ||
       Boolean(preflightCase?.local);
+    const untimed = scenario === "content-local-untimed";
     const heldElsewhere = scenario === "content-held";
     // Only the target branch moved since the last full issue review.
     const targetDrift = scenario.startsWith("content-target-drift");
@@ -547,6 +578,21 @@ else {
       mkdirSync(itemsDir);
       writeFileSync(join(itemsDir, `${ITEM_NUMBER}.md`), priorMarkdown);
     }
+    const fallback = preflightCase?.fallback;
+    const recovered =
+      "Codex review: needs changes before merge.\n## Findings\n- [P2] Earlier finding\n<!-- clawsweeper-verdict:local sha=" +
+      baseSha +
+      " reviewed_at=2026-01-01T00:00:00Z -->";
+    if (fallback) {
+      mkdirSync(artifactDir);
+      const prior = priorMarkdown.replace(headSha, baseSha);
+      writeFileSync(
+        join(artifactDir, String(ITEM_NUMBER) + ".md"),
+        fallback === "opted-out" ? prior.replace("---", "---\nlocal_history: disabled") : prior,
+      );
+      if (fallback === "empty") writeFileSync(historyPath, "");
+      if (fallback === "existing") writeFileSync(historyPath, recovered + "\nExisting detail");
+    }
     let hydrationCalls = 0;
     let generationCalls = 0;
     let startCommentCalls = 0;
@@ -803,9 +849,11 @@ process.exitCode = 1;
       },
       previousClawSweeperReviewDigestFromReport: () => digest("previous"),
       renderReviewCommentFromReport: () =>
-        outputCase?.surface === "history"
-          ? "x".repeat(4 * 1024 * 1024 + 1)
-          : "rendered review history",
+        fallback
+          ? recovered
+          : outputCase?.surface === "history"
+            ? "x".repeat(4 * 1024 * 1024 + 1)
+            : "rendered review history",
       repoFromArgs: () => ({ owner: "openclaw", repo: "openclaw" }),
       reportFileName: (_repo, number) => `${number}.md`,
       reportReviewFindings: () => [],
@@ -816,6 +864,7 @@ process.exitCode = 1;
       reviewPolicyHash: () => POLICY,
       runReviewCheckoutInspection: (options) => {
         checkoutInspectionCalls += 1;
+        if (untimed) assert.ok(Number.isFinite(options.timeoutMs) && options.timeoutMs > 0);
         inspectedPrompt = options.initialPrompt;
         if (refuseScan)
           return runAgentCheckoutInspection({
@@ -870,18 +919,15 @@ process.exitCode = 1;
           "workflow supplies the runtime prompt; media fallback is unreachable",
         );
         assert.equal(reviewEnv.GH_TOKEN, "synthetic-inspection-token");
-        if (scenario === "changed-pr-clean" && !outputCase && !publicationCase) {
-          assert.equal(reasoningEffort, "medium");
-          assert.equal(serviceTier, "");
-        }
-        if (scenario === "changed-pr-proof-maintainer-change") {
-          assert.equal(reasoningEffort, "medium");
-          assert.equal(serviceTier, "fast");
-        }
+        // Every author gets one profile: hosted runs default to high reasoning on
+        // standard service; local runs keep the local medium profile.
+        const localRun = Boolean(
+          preflightCase?.local || outputCase?.localOnly || (!outputCase && partialJsonFailure),
+        );
+        assert.equal(reasoningEffort, localRun ? "medium" : "high");
+        assert.equal(serviceTier, "");
         if (writeAccessAuthor) {
-          assert.equal(reasoningEffort, "medium");
-          assert.equal(serviceTier, "fast");
-          // Write access alone selects priority service; it is not maintainer authorship.
+          // Write access is not maintainer authorship.
           assert.equal(reviewItem.authorAssociation, "CONTRIBUTOR");
         }
         generationCalls += 1;
@@ -997,6 +1043,21 @@ process.exitCode = 1;
     try {
       const { reviewCommand } = createReviewCommandWorkflow(dependencies);
       const execute = () => {
+        if (untimed) {
+          return reviewCommand(
+            parseArgs([
+              "--target-repo",
+              REPO,
+              "--items-dir",
+              itemsDir,
+              "--local-only",
+              "--artifact-dir",
+              artifactDir,
+              "--codex-timeout-ms",
+              "0",
+            ]),
+          );
+        }
         const commonArgs = [
           "--target-repo",
           REPO,
@@ -1017,6 +1078,7 @@ process.exitCode = 1;
                   "--artifact-dir",
                   artifactDir,
                   "--skip-start-comment",
+                  ...(preflightCase.noLocalHistory ? ["--no-local-history"] : []),
                   ...(preflightCase.local
                     ? ["--local-only"]
                     : [
@@ -1431,6 +1493,23 @@ process.exitCode = 1;
       }
       if (codexFailure || preparationFailure) {
         await assert.rejects(execute, /Codex failed/);
+        if (fallback) {
+          const prior = readLocalExactReviewHistory(
+            historyPath,
+            join(artifactDir, String(ITEM_NUMBER) + ".md"),
+            item,
+            () => assert.fail("failed report must not seed history"),
+          );
+          assert.equal(
+            prior,
+            fallback === "opted-out"
+              ? ""
+              : fallback === "existing"
+                ? recovered + "\nExisting detail"
+                : recovered,
+          );
+          assert.ok(!prior.includes(headSha));
+        }
         assert.equal(generationCalls, 1);
         assert.equal(reviewTreeCleanupCalls, 1);
         assert.equal(existsSync(providerCalls), false);
@@ -1479,6 +1558,16 @@ process.exitCode = 1;
       if (preflightCase) {
         const report = readFileSync(join(artifactDir, `${ITEM_NUMBER}.md`), "utf8");
         if (preflightCase.local) {
+          if (preflightCase.noLocalHistory) {
+            assert.match(report, /^local_history: disabled$/m);
+            assert.equal(existsSync(historyPath), false);
+            assert.equal(
+              localExactBootstrapReviewCommentBody(report, item, () =>
+                assert.fail("opted-out report rendered"),
+              ),
+              "",
+            );
+          }
           assert.match(report, preflightCase.missing ? /Source unknown\./ : /Source matches\./);
           assert.equal(report.match(/## Local preflight source/g)?.length, 1);
           assert.doesNotMatch(report, /## Preflight source/);
@@ -1608,6 +1697,14 @@ process.exitCode = 1;
       assert.equal(hydrationCalls, hydrated ? 1 : 0);
       assert.equal(generationCalls, 0);
       assert.equal(startCommentCalls, 0);
+      if (untimed) {
+        assert.equal(checkoutInspectionCalls, 1);
+        assert.match(
+          readFileSync(join(artifactDir, `${ITEM_NUMBER}.md`), "utf8"),
+          /^local_checkout_access: verified$/m,
+        );
+        return;
+      }
       assert.ok(structuralFetches >= 2);
       assert.equal(cachedCompletions, 1);
       assert.equal(checkoutInspectionCalls, 1);
@@ -1686,6 +1783,16 @@ for (const scenario of ["changed-pr-clean", "structural-clean", "content-clean"]
   });
   testScheduledCacheScenario(scenario, undefined, undefined, { local: true, hostedPrior: true });
 }
+for (const fallback of ["missing", "empty", "existing", "opted-out"] as const) {
+  testScheduledCacheScenario("changed-pr-codex-failure", undefined, undefined, {
+    local: true,
+    fallback,
+  });
+}
+testScheduledCacheScenario("changed-pr-clean", undefined, undefined, {
+  local: true,
+  noLocalHistory: true,
+});
 testScheduledCacheScenario("changed-pr-clean", undefined, undefined, {
   local: true,
   metadata: true,

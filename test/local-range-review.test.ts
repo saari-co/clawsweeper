@@ -1,3 +1,4 @@
+import { writeLocalReviewCodex, writeNodeCodex } from "./helpers/local-review-codex.ts";
 import { assertChildExited } from "./helpers/assert-child-exited.ts";
 import { renderReviewCommentFromReport } from "../dist/clawsweeper-report-comment-presentation.js";
 import assert from "node:assert/strict";
@@ -5,6 +6,7 @@ import test from "node:test";
 import { useFakeScanner } from "./agent-input-scan-helpers.ts";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -12,6 +14,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
@@ -26,7 +29,7 @@ import {
 import { buildPullRequestReviewEvidence, readReviewGit } from "../dist/pr-review-evidence.js";
 import { createLocalRangeReviewer } from "../dist/clawsweeper-local-review.js";
 import { resolveSpawnCommand, runText, SWEEPER_COMMAND_MAX_BUFFER_BYTES } from "../dist/command.js";
-import { changelogReviewDecision, reviewFinding } from "./helpers.ts";
+import { changelogReviewDecision, closeDecision, reviewFinding } from "./helpers.ts";
 import { reviewPromptSections } from "../dist/review-prompt-sections.js";
 import { markdownFor } from "../dist/clawsweeper-report-document.js";
 import { reviewDecisionParser } from "../dist/clawsweeper-decision-parser.js";
@@ -973,58 +976,6 @@ process.exit(1);
   }
 });
 
-function writeNodeCodex(harness: string, script: string): string {
-  const fakeCodexScript = join(harness, "fake-codex.mjs");
-  const fakeCodex =
-    process.platform === "win32" ? join(harness, "fake-codex.cmd") : join(harness, "fake-codex");
-  writeFileSync(fakeCodexScript, script);
-  if (process.platform === "win32") {
-    writeFileSync(fakeCodex, `@echo off\r\n"${process.execPath}" "${fakeCodexScript}" %*\r\n`);
-  } else {
-    writeFileSync(fakeCodex, `#!/bin/sh\nexec "${process.execPath}" "${fakeCodexScript}" "$@"\n`, {
-      mode: 0o755,
-    });
-  }
-  return fakeCodex;
-}
-
-function writeLocalReviewCodex(harness: string, priorFindingTitle = ""): string {
-  return writeNodeCodex(
-    harness,
-    `import { spawnSync } from "node:child_process";
-import fs from "node:fs";
-const args = process.argv.slice(2);
-if (args[0] === "sandbox") {
-  const separator = args.indexOf("--");
-  const result = spawnSync(args[separator + 1], args.slice(separator + 2), {
-    cwd: process.cwd(),
-    encoding: "utf8",
-  });
-  process.stdout.write(result.stdout ?? "");
-  process.stderr.write(result.stderr ?? "");
-  process.exit(result.status ?? 1);
-}
-
-const prompt = fs.readFileSync(0, "utf8");
-if (process.env.LOCAL_REVIEW_PROMPT) fs.writeFileSync(process.env.LOCAL_REVIEW_PROMPT, prompt);
-const captures = fs.existsSync(process.env.LOCAL_REVIEW_CAPTURE)
-  ? JSON.parse(fs.readFileSync(process.env.LOCAL_REVIEW_CAPTURE, "utf8"))
-  : [];
-captures.push({
-  hasPreviousReview: prompt.includes('"previousClawSweeperReview"'),
-  hasPriorFinding: prompt.includes(${JSON.stringify(priorFindingTitle)}),
-  previousReviewedSha: prompt.match(/"reviewedSha":\\s*"([^"]+)"/)?.[1] ?? null,
-});
-fs.writeFileSync(process.env.LOCAL_REVIEW_CAPTURE, JSON.stringify(captures));
-if (process.env.LOCAL_REVIEW_FAIL === "1") {
-  process.stderr.write("deterministic local review failure\\n");
-  process.exit(1);
-}
-process.stdout.write(fs.readFileSync(process.env.LOCAL_REVIEW_DECISION, "utf8") + "\\n");
-`,
-  );
-}
-
 test("both local-range entrypoints review unlisted targets without hosted admission", (t) => {
   useFakeScanner(t);
   const dir = initRepo();
@@ -1052,12 +1003,18 @@ test("both local-range entrypoints review unlisted targets without hosted admiss
     const capturePath = join(harness, "capture.json");
     const fakeCodex = writeLocalReviewCodex(harness);
     let index = 0;
-    for (const cli of [LOCAL_CLI, CLI]) {
+    for (const [cli, ...deadline] of [
+      [LOCAL_CLI],
+      [CLI],
+      [LOCAL_CLI, "--codex-timeout-ms", "0"],
+      [CLI, "--codex-timeout-ms", "0"],
+    ] as const) {
       const result = spawnReview(
         cli,
         [
           "review",
           "--local-range",
+          ...deadline,
           "--base",
           "base-ref",
           "--target-dir",
@@ -1423,9 +1380,11 @@ test("--local-range preserves native history and exports current preflight summa
     JSON.stringify(
       changelogReviewDecision({
         summary: "The deterministic local review found one history-sensitive defect.",
+        nextStep: { kind: "none", text: "" },
         bestSolution: "Preserve earlier local review context on the next iteration.",
         reviewFindings: [
           reviewFinding({
+            priority: 2,
             title: priorFindingTitle,
             body: "A follow-up local review must see this earlier finding.",
             file: "feature.txt",
@@ -1487,7 +1446,10 @@ test("--local-range preserves native history and exports current preflight summa
     assert.equal(preflight.base, git(dir, "merge-base", base, "HEAD"));
     assert.equal(preflight.head, git(dir, "rev-parse", "HEAD"));
     assert.equal(preflight.completion, shouldFail ? "failed" : "complete");
-    if (!shouldFail) assert.match(preflight.summary, /1 reported finding/);
+    if (!shouldFail) {
+      const count = reportReviewDecision(output.reports[0].report).reviewFindings.length;
+      assert.ok(preflight.summary.includes(`${count} reported finding`));
+    }
     assert.match(preflight.summary, /not a clean verdict/);
   }
 
@@ -1503,19 +1465,46 @@ test("--local-range preserves native history and exports current preflight summa
     const firstHead = git(dir, "rev-parse", "HEAD");
 
     runReview(join(harness, "run-1"));
-    writeFileSync(join(dir, "feature.txt"), "first\nsecond\n");
-    git(dir, "add", "feature.txt");
-    git(dir, "commit", "-q", "-m", "fix: follow up on local review");
-    const failedHead = git(dir, "rev-parse", "HEAD");
-    runReview(join(harness, "run-2-failed"), "base-ref", true);
-    runReview(join(harness, "run-3"));
-
     const historyPath = resolve(
       dir,
       git(dir, "rev-parse", "--git-path", "clawsweeper/reviews"),
       `local-range-review-history-openclaw-clawsweeper-${baseSha}.md`,
     );
+    const original = statSync(historyPath);
+    const firstHistory = readFileSync(historyPath, "utf8");
+    if (process.platform !== "win32") {
+      assert.equal(original.mode & 0o777, 0o600);
+      chmodSync(historyPath, 0o644);
+    }
+    writeFileSync(join(dir, "feature.txt"), "first\nsecond\n");
+    git(dir, "add", "feature.txt");
+    git(dir, "commit", "-q", "-m", "fix: follow up on local review");
+    const failedHead = git(dir, "rev-parse", "HEAD");
+    runReview(join(harness, "run-2-failed"), "base-ref", true);
+    assert.equal(readFileSync(historyPath, "utf8"), firstHistory);
+    if (process.platform !== "win32") assert.equal(statSync(historyPath).mode & 0o777, 0o644);
+    writeFileSync(
+      decisionPath,
+      JSON.stringify(
+        closeDecision({
+          decision: "keep_open",
+          closeReason: "none",
+          overallCorrectness: "patch is correct",
+          nextStep: { kind: "none", text: "" },
+        }),
+      ),
+    );
+    runReview(join(harness, "run-3"));
+
+    if (process.platform !== "win32") {
+      const replacement = statSync(historyPath);
+      assert.equal(replacement.mode & 0o777, 0o600);
+      assert.notEqual(replacement.ino, original.ino);
+    }
     const relatedHistory = readFileSync(historyPath, "utf8");
+    assert.match(relatedHistory, /^Codex review: passed\./);
+    assert.doesNotMatch(relatedHistory, /Bind the durable review identity|hold=review_identity/);
+    assert.ok(relatedHistory.includes(`needs changes before merge. :: [P2] ${priorFindingTitle}`));
     assert.match(relatedHistory, /Review history \(1 earlier review cycle\)/);
     assert.match(relatedHistory, new RegExp(firstHead));
 

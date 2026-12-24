@@ -1,3 +1,4 @@
+import { CODE_PASS_WITH_FAILED_CHECKS } from "./clawsweeper-markdown.js";
 import { clearInPlaceReviewStartStatus } from "./review-comment-markers.js";
 
 export interface ReviewHistoryCycle {
@@ -72,10 +73,10 @@ const DETAILED_FINDING_PATTERN = /^- \*\*\[(P[0-3])\] (.+?):\*\*/;
 const SUMMARY_FINDING_PATTERN = /^- \[(P[0-3])\] (.+)$/;
 const HISTORY_HEAD_PATTERN = /^(.+) sha (\S+)$/;
 
-function sanitizeHistoryField(value: string): string {
+function sanitizeHistoryField(value: string, local = false): string {
   const collapsed = value
     .replace(/\s+/g, " ")
-    .replaceAll("::", ":")
+    .replace(local ? /(?<=\s)::(?=\s|$)/g : /::/g, ":")
     .replaceAll("|", "/")
     .replaceAll("<", "‹")
     .replaceAll(">", "›")
@@ -85,11 +86,11 @@ function sanitizeHistoryField(value: string): string {
     : collapsed;
 }
 
-function reviewHistoryLine(cycle: ReviewHistoryCycle): string {
+function reviewHistoryLine(cycle: ReviewHistoryCycle, local: boolean): string {
   const findings = cycle.findings.length
     ? cycle.findings
         .slice(0, MAX_CYCLE_FINDINGS)
-        .map(sanitizeHistoryField)
+        .map((finding) => sanitizeHistoryField(finding, local))
         .filter(Boolean)
         .join(HISTORY_FINDING_SEPARATOR)
     : "none";
@@ -101,7 +102,10 @@ function reviewHistoryLine(cycle: ReviewHistoryCycle): string {
   );
 }
 
-export function renderReviewHistorySection(ledger: ReviewHistoryLedger): string {
+export function renderReviewHistorySection(
+  ledger: ReviewHistoryLedger,
+  destination?: "local-history" | "publication",
+): string {
   if (!ledger.cycles.length) return "";
   const cycles = ledger.cycles.slice(-MAX_REVIEW_HISTORY_CYCLES);
   const totalCompletedCycles = Math.max(ledger.totalCompletedCycles, cycles.length);
@@ -113,7 +117,7 @@ export function renderReviewHistorySection(ledger: ReviewHistoryLedger): string 
     `<summary>Review history (${totalCompletedCycles} earlier review ${noun}${retainedSuffix})</summary>`,
     "",
     `${REVIEW_HISTORY_MARKER_PREFIX}v=1 total=${totalCompletedCycles} -->`,
-    ...cycles.map(reviewHistoryLine),
+    ...cycles.map((cycle) => reviewHistoryLine(cycle, destination === "local-history")),
     "",
     "</details>",
   ].join("\n");
@@ -527,13 +531,10 @@ export function reviewHistoryCycleFromCommentBody(body: string): ReviewHistoryCy
     return null;
   }
   const lines = body.split(/\r?\n/);
-  let verdict = "";
+  let verdict = body.startsWith(CODE_PASS_WITH_FAILED_CHECKS) ? "passed." : "";
   for (const line of lines) {
-    const match = line.trim().match(VERDICT_LINE_PATTERN);
-    if (match?.[1]) {
-      verdict = match[1].trim();
-      break;
-    }
+    if (verdict) break;
+    verdict = line.trim().match(VERDICT_LINE_PATTERN)?.[1]?.trim() ?? "";
   }
   if (!verdict) return null;
   const freshnessIndex = verdict.toLowerCase().indexOf("_reviewed ");

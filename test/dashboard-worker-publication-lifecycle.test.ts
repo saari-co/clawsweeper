@@ -2853,6 +2853,7 @@ for (const queued of [
     const driver = state.items[`terminal-finalization:${item.key}:${identity.revision}`];
     if (superseded) {
       assert.equal(driver?.terminalFinalization?.disposition, "superseded");
+      assert.equal(driver?.terminalFinalization?.statusDetail, "A newer review replaced this one.");
       assert.equal(driver?.decision.commandStatusMarker, producerMarker);
     } else {
       assert.equal(driver, undefined);
@@ -4213,10 +4214,11 @@ async function pendingTerminalFinalizerFixture(storage = new MemoryDurableStorag
   return { storage, lifecycle, finalizer, oldMarker, identity };
 }
 
-test("the completed finalizer refreshes only an unowned older hold on the reviewed head", async () => {
-  for (const scenario of ["older hold", "dispatched owner", "same-second hold", "different head"]) {
-    const original =
-      "<!-- clawsweeper-pr-ack:opened item=790 -->\n<!-- clawsweeper-review-progress:start -->\n### ClawSweeper review blocked\n<!-- clawsweeper-review-progress:end -->";
+test("the completed finalizer refreshes only unowned older notices on the reviewed head", async () => {
+  const notices = ["blocked", "started", "interrupted"];
+  for (const scenario of [...notices, "dispatched owner", "same-second hold", "different head"]) {
+    const refresh = notices.includes(scenario);
+    const original = `<!-- clawsweeper-pr-ack:opened item=790 -->\n<!-- clawsweeper-review-progress:start -->\n### ClawSweeper review ${refresh ? scenario : "blocked"}\n<!-- clawsweeper-review-progress:end -->`;
     const receipt = {
       id: 42,
       user: { login: "clawsweeper[bot]" },
@@ -4259,7 +4261,7 @@ test("the completed finalizer refreshes only an unowned older hold on the review
       };
       await harness.queue.alarm();
       assert.equal(harness.dispatched.length, 1, "the command finalizer still dispatches");
-      if (scenario === "older hold") assert.match(receipt.body, /### ClawSweeper review complete/);
+      if (refresh) assert.match(receipt.body, /### ClawSweeper review complete/);
       else assert.equal(receipt.body, original, scenario);
     } finally {
       harness.restore();
@@ -6487,7 +6489,42 @@ test("audit cursor checkpoints survive reconstruction and reject stale batch wri
   // An older cursor-only writer cannot erase a live batch.
   const preserved = await putDurableCursor(store, 12, written.revision);
   assert.deepEqual(preserved.auditBatch, batch);
-  const completed = await putDurableCursor(store, 12, preserved.revision, null);
+  // The store commits the write, but its response never reaches the client.
+  const loseFirstResponse = (afterCommit = async () => {}) => {
+    let lost = false;
+    return {
+      ...store,
+      attempts: 3,
+      sleep: async () => {},
+      fetchImpl: async (url, init) => {
+        const response = await store.fetchImpl(url, init);
+        if (lost) return response;
+        lost = true;
+        await afterCommit();
+        throw new Error("The operation was aborted due to timeout");
+      },
+    };
+  };
+  const drained = { ...batch, outstandingRunIds: ["1"] };
+  const recovered = await putDurableCursor(loseFirstResponse(), 12, preserved.revision, drained);
+  assert.equal(recovered.revision, preserved.revision + 1);
+  assert.deepEqual(await fetchDurableCursor(store), recovered);
+  assert.deepEqual(recovered.auditBatch, drained);
+  // A different writer that moved the cursor in between still conflicts.
+  await assert.rejects(
+    putDurableCursor(
+      loseFirstResponse(async () => {
+        await putDurableCursor(store, 12, recovered.revision + 1, batch);
+      }),
+      12,
+      recovered.revision,
+      drained,
+    ),
+    /revision_conflict/,
+  );
+  const latest = await fetchDurableCursor(store);
+  assert.deepEqual(latest.auditBatch, batch);
+  const completed = await putDurableCursor(store, 12, latest.revision, null);
   assert.equal(completed.auditBatch, null);
   await assert.rejects(
     putDurableCursor(
