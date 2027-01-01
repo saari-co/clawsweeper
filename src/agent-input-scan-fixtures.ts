@@ -1215,24 +1215,37 @@ function classifyReviewedFindings(
         input.references.some(({ source }) => !fixture.sources.includes(source)));
     if (staged?.kind === "patch" || staged?.kind === "raw_diff") {
       if (typeof file !== "string" || scannerLine === null) return refuse("metadata_mismatch");
-      if (finding.DetectorType === 58) {
+      if (finding.DetectorType === 58 || finding.DetectorType === 100) {
         const parts = object(finding.SecretParts);
+        const isGlobalApiKey = finding.DetectorType === 58;
+        const detector = isGlobalApiKey ? "CloudflareGlobalApiKey" : "CloudflareApiToken";
+        const validDetectorFields = isGlobalApiKey
+          ? typeof finding.VerificationError === "string" &&
+            !!finding.VerificationError &&
+            parts !== undefined &&
+            exactStringRecord(parts, ["key", "email"]) &&
+            parts.key === raw &&
+            typeof parts.email === "string" &&
+            rawV2 === raw + parts.email &&
+            finding.Redacted === parts.email
+          : (finding.VerificationError === undefined ||
+              (typeof finding.VerificationError === "string" && !!finding.VerificationError)) &&
+            parts !== undefined &&
+            exactStringRecord(parts, ["key"]) &&
+            parts.key === raw &&
+            rawV2 === "" &&
+            finding.Redacted === "";
         if (
-          finding.DetectorName !== "CloudflareGlobalApiKey" ||
+          finding.DetectorName !== detector ||
           (staged.kind === "raw_diff" && scannerLine !== 1) ||
           finding.SourceType !== 15 ||
           finding.Verified !== false ||
-          typeof finding.VerificationError !== "string" ||
-          !finding.VerificationError ||
           (finding.DecoderName !== "PLAIN" && finding.DecoderName !== "HTML") ||
           finding.ExtraData !== null ||
           finding.StructuredData !== null ||
           !raw ||
           !rawDigest ||
-          !exactStringRecord(parts, ["key", "email"]) ||
-          parts?.key !== raw ||
-          rawV2 !== raw + parts.email ||
-          finding.Redacted !== parts.email
+          !validDetectorFields
         )
           return refuse("metadata_mismatch");
         const witnessKey = `${file}:${rawDigest}`;
@@ -1249,15 +1262,15 @@ function classifyReviewedFindings(
           offset !== -1;
           offset = proof.indexOf(literal, offset + literal.length)
         )
-          proof.fill("_", offset, offset + literal.length);
+          proof.fill(" ", offset, offset + literal.length);
         proofInputs.set(file, proof);
         for (const witness of witnesses) {
-          const key = `git-object:${rawDigest}:${witness.source}`;
+          const key = `git-object:${finding.DetectorType}:${rawDigest}:${witness.source}`;
           const group = classified.get(key) ?? {
             classification: "git_object_id" as const,
             fixtureSha256: rawDigest,
             source: witness.source,
-            detector: "CloudflareGlobalApiKey",
+            detector,
             findings: new Map<string, ClassifiedFinding>(),
           };
           const findingKey = `${staged.id}:${scannerLine}:${finding.DecoderName}:${witness.patchLine}`;
