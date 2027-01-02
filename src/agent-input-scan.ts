@@ -802,6 +802,12 @@ export function scanAgentInput(options: {
         const proofInputs = new Map<string, FixtureScanInput>(inputs);
         for (const [file, bytes] of classification.proofInputs) {
           const original = inputs.get(file);
+          if (original?.kind === "prompt") {
+            stage(bytes, { kind: "additional" }, original.id, proofDir);
+            const proofFile = join(proofDir, original.id);
+            proofInputs.set(proofFile, { kind: "additional", id: original.id, bytes });
+            continue;
+          }
           if (original?.kind !== "patch" && original?.kind !== "raw_diff")
             throw new AgentInputScanError("incomplete_source");
           stage(bytes, original, original.id, proofDir);

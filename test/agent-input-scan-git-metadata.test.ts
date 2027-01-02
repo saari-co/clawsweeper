@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { devNull, tmpdir } from "node:os";
@@ -12,7 +12,10 @@ import {
 } from "../dist/agent-input-scan-fixtures.js";
 import { TRUFFLEHOG_VERSION } from "../dist/review-tool-bootstrap.js";
 import { AgentInputScanError, scanAgentInput } from "../dist/agent-input-scan.js";
-import { EXACT_TUPLE_CONFIG_ENV } from "../dist/saari-exact-tuple.js";
+import {
+  comprehensiveExactTuplePrompt,
+  EXACT_TUPLE_CONFIG_ENV,
+} from "../dist/saari-exact-tuple.js";
 import { createReviewCoreRuntime } from "../dist/clawsweeper-review-core.js";
 import {
   CLAWSWEEPER_DECISION_SCHEMA_PATH,
@@ -536,4 +539,562 @@ process.exit(emit ? 183 : 0);
     mock.mock.restore();
     assert.equal(readFileSync(callsFile, "utf8"), "primary\nsupplemental\n");
   }
+});
+
+test("buildReviewPrompt accounts for exact-tuple base and head SHAs in gitMetadata.oids", () => {
+  const baseSha = "34bc387d".repeat(5);
+  const headSha = "ef5bf1a2".repeat(5);
+  const runtime = createReviewCoreRuntime({
+    reviewItemPromptPaths: REVIEW_ITEM_PROMPT_PATHS,
+    decisionSchemaPath: CLAWSWEEPER_DECISION_SCHEMA_PATH,
+  } as Parameters<typeof createReviewCoreRuntime>[0]);
+  const identity = {
+    repository: "openclaw/openclaw",
+    repositoryId: 42,
+    itemNumber: 70,
+    baseSha,
+    headSha,
+    reviewEpoch: 1,
+    reviewScope: "comprehensive" as const,
+    reviewerActor: "clawsweeper[bot]",
+    artifactPrefix: "openclaw",
+  };
+  const { text, gitMetadata } = runtime.buildReviewPrompt(
+    item({ kind: "pull_request", number: 70 }),
+    {
+      issue: { html_url: "https://github.com/openclaw/openclaw/pull/70", body: "Bench PR." },
+      pullRequest: {
+        base: { ref: "main", sha: baseSha },
+        head: { ref: "feat/bench-cloudflare-runtime", sha: headSha },
+      },
+      comments: [],
+      timeline: [],
+    },
+    { ...git, mainSha: baseSha },
+    "",
+    { exactTuplePrompt: comprehensiveExactTuplePrompt(identity) },
+  );
+  assert.ok(gitMetadata);
+  for (const sha of [baseSha, headSha]) {
+    const rendered = text.split(sha).length - 1;
+    const accounted = gitMetadata.oids.filter((oid) => oid === sha).length;
+    assert.equal(rendered, accounted, `SHA ${sha} count mismatch`);
+    assert.ok(rendered > 0);
+  }
+});
+
+test("classifyReviewedFixtureScan classifies proven prompt Git OIDs for CloudflareApiToken and CloudflareGlobalApiKey and refuses unapproved cases", (t) => {
+  const fixture = createCloudflareDiffFixture(t, {
+    source: "runner/worker.ts",
+    promptText: () =>
+      JSON.stringify(
+        {
+          pullRequest: {
+            head: {
+              ref: "feat/bench-cloudflare-runtime",
+              sha: "placeholder",
+            },
+          },
+        },
+        null,
+        2,
+      ) + "\n",
+  });
+  const promptText =
+    JSON.stringify(
+      {
+        pullRequest: {
+          head: {
+            ref: "feat/bench-cloudflare-runtime",
+            sha: fixture.to,
+          },
+        },
+      },
+      null,
+      2,
+    ) + "\n";
+  const promptFile = "/scanner/prompt";
+  const shaLine = promptText.split("\n").findIndex((line) => line.includes(fixture.to)) + 1;
+  assert.ok(shaLine > 1);
+
+  const setPrompt = (text: string, gitMetadata?: { oids: string[]; historyOids?: string[] }) => {
+    fixture.inputs.set(promptFile, {
+      kind: "prompt",
+      id: "prompt",
+      bytes: Buffer.from(text),
+      ...(gitMetadata ? { gitMetadata } : {}),
+    });
+  };
+  setPrompt(promptText, { oids: [fixture.to] });
+
+  const expectedDigest = createHash("sha256").update(fixture.to).digest("hex");
+  for (const [label, overrides] of [
+    [
+      "prompt plain without VerificationError",
+      { Raw: fixture.to, SecretParts: { key: fixture.to } },
+    ],
+    [
+      "prompt plain with VerificationError",
+      {
+        Raw: fixture.to,
+        SecretParts: { key: fixture.to },
+        VerificationError: "connection refused",
+      },
+    ],
+    [
+      "prompt html decoder",
+      { Raw: fixture.to, SecretParts: { key: fixture.to }, DecoderName: "HTML" },
+    ],
+  ] as const) {
+    const result = fixture.classify([
+      fixture.makeFinding(
+        {
+          ...overrides,
+          SourceMetadata: { Data: { Filesystem: { file: promptFile, line: shaLine } } },
+        },
+        "prompt",
+      ),
+    ]);
+    assert.equal(result.kind, "git_metadata_proof_required", label);
+    if (result.kind !== "git_metadata_proof_required") continue;
+    assert.deepEqual(result.notices, [
+      {
+        classification: "git_object_id",
+        fixtureSha256: expectedDigest,
+        source: "prompt",
+        detector: "CloudflareApiToken",
+        findings: [
+          {
+            blob: "prompt",
+            scannerLine: shaLine,
+            literalLine: shaLine,
+            decoder: "DecoderName" in overrides ? overrides.DecoderName : "PLAIN",
+            occurrences: 1,
+          },
+        ],
+      },
+    ]);
+    const masked = result.proofInputs.get(promptFile);
+    assert.ok(masked, label);
+    assert.equal(masked.toString("utf8"), promptText.replaceAll(fixture.to, " ".repeat(40)));
+    assert.ok(!masked.toString("utf8").includes("_".repeat(40)));
+  }
+
+  const combinedDetectors = fixture.classify([
+    fixture.makeFinding(
+      {
+        Raw: fixture.to,
+        SecretParts: { key: fixture.to },
+        DecoderName: "HTML",
+        SourceMetadata: { Data: { Filesystem: { file: promptFile, line: shaLine } } },
+      },
+      "prompt",
+    ),
+    fixture.makeFinding(
+      {
+        DetectorType: 58,
+        DetectorName: "CloudflareGlobalApiKey",
+        VerificationError: "synthetic unavailable verifier",
+        Raw: fixture.to,
+        RawV2: `${fixture.to}owner@example.invalid`,
+        Redacted: "owner@example.invalid",
+        SecretParts: { key: fixture.to, email: "owner@example.invalid" },
+        SourceMetadata: { Data: { Filesystem: { file: promptFile, line: shaLine } } },
+      },
+      "prompt",
+    ),
+  ]);
+  assert.equal(combinedDetectors.kind, "git_metadata_proof_required");
+  if (combinedDetectors.kind === "git_metadata_proof_required") {
+    assert.deepEqual(
+      combinedDetectors.notices.map((notice) => [
+        notice.classification,
+        notice.detector,
+        notice.source,
+      ]),
+      [
+        ["git_object_id", "CloudflareApiToken", "prompt"],
+        ["git_object_id", "CloudflareGlobalApiKey", "prompt"],
+      ],
+    );
+  }
+
+  const combinedRawDiffAndPrompt = fixture.classify([
+    fixture.makeFinding({}, "raw_diff"),
+    fixture.makeFinding(
+      {
+        Raw: fixture.to,
+        SecretParts: { key: fixture.to },
+        DecoderName: "HTML",
+        SourceMetadata: { Data: { Filesystem: { file: promptFile, line: shaLine } } },
+      },
+      "prompt",
+    ),
+  ]);
+  assert.equal(combinedRawDiffAndPrompt.kind, "git_metadata_proof_required");
+  if (combinedRawDiffAndPrompt.kind === "git_metadata_proof_required") {
+    assert.ok(combinedRawDiffAndPrompt.proofInputs.has(fixture.rawDiffFile));
+    assert.ok(combinedRawDiffAndPrompt.proofInputs.has(promptFile));
+  }
+
+  const unapprovedSha = "9".repeat(40);
+  const realShapedToken = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-ab";
+  for (const [label, text, gitMetadata, raw] of [
+    [
+      "non-OID 40-hex in prompt",
+      promptText.replace(fixture.to, unapprovedSha),
+      { oids: [fixture.to] },
+      unapprovedSha,
+    ],
+    ["missing gitMetadata on prompt", promptText, undefined, fixture.to],
+    ["OID only in historyOids", promptText, { oids: [], historyOids: [fixture.to] }, fixture.to],
+    [
+      "extra unrendered copy of head SHA in prompt",
+      `${promptText}extra=${fixture.to}\n`,
+      { oids: [fixture.to] },
+      fixture.to,
+    ],
+    [
+      "OID embedded inside longer token",
+      promptText.replace(fixture.to, `x${fixture.to}y`),
+      { oids: [fixture.to] },
+      fixture.to,
+    ],
+    [
+      "real-shaped Cloudflare token in prompt",
+      promptText.replace(fixture.to, realShapedToken),
+      { oids: [fixture.to] },
+      realShapedToken,
+    ],
+  ] as const) {
+    setPrompt(text, gitMetadata);
+    const refused = fixture.classify([
+      fixture.makeFinding(
+        {
+          Raw: raw,
+          SecretParts: { key: raw },
+          SourceMetadata: { Data: { Filesystem: { file: promptFile, line: shaLine } } },
+        },
+        "prompt",
+      ),
+    ]);
+    assert.equal(refused.kind, "refused", label);
+    if (refused.kind === "refused" && refused.diagnostic.kind === "unclassified_finding") {
+      assert.equal(refused.diagnostic.reason, "material_not_reviewed", label);
+    }
+  }
+
+  setPrompt(promptText, { oids: [fixture.to] });
+  for (const [label, overrides] of [
+    ["verified true on prompt", { Verified: true }],
+    ["non-null ExtraData on prompt", { ExtraData: { note: "extra" } }],
+    ["non-null StructuredData on prompt", { StructuredData: { note: "extra" } }],
+    ["unsupported BASE64 decoder on prompt", { DecoderName: "BASE64" }],
+    ["wrong DetectorName on prompt", { DetectorName: "CloudflareGlobalApiKey" }],
+    ["non-empty RawV2 on prompt", { RawV2: "unexpected" }],
+  ] as const) {
+    const refused = fixture.classify([
+      fixture.makeFinding(
+        {
+          Raw: fixture.to,
+          SecretParts: { key: fixture.to },
+          SourceMetadata: { Data: { Filesystem: { file: promptFile, line: shaLine } } },
+          ...overrides,
+        },
+        "prompt",
+      ),
+    ]);
+    assert.equal(refused.kind, "refused", label);
+    if (refused.kind === "refused" && refused.diagnostic.kind === "unclassified_finding") {
+      assert.equal(refused.diagnostic.reason, "metadata_mismatch", label);
+    }
+  }
+
+  const leakedHeadInCode = createCloudflareDiffFixture(t);
+  const targetSha = leakedHeadInCode.from;
+  const leakedInHead = createCloudflareDiffFixture(t, {
+    headContent: () => `export const leaked = "${targetSha}";\n`,
+  });
+  leakedInHead.inputs.set(promptFile, {
+    kind: "prompt",
+    id: "prompt",
+    bytes: Buffer.from(promptText.replace(fixture.to, targetSha)),
+    gitMetadata: { oids: [targetSha] },
+  });
+  const codeLeakResult = leakedInHead.classify([
+    leakedInHead.makeFinding(
+      {
+        Raw: targetSha,
+        SecretParts: { key: targetSha },
+        SourceMetadata: { Data: { Filesystem: { file: promptFile, line: shaLine } } },
+      },
+      "prompt",
+    ),
+  ]);
+  assert.equal(codeLeakResult.kind, "refused");
+  if (
+    codeLeakResult.kind === "refused" &&
+    codeLeakResult.diagnostic.kind === "unclassified_finding"
+  ) {
+    assert.equal(codeLeakResult.diagnostic.reason, "material_not_reviewed");
+  }
+});
+
+test("scanAgentInput admits proven prompt Git OIDs under reviewed fixture policy after space-masked supplemental scan and refuses residual findings", (t) => {
+  if (process.platform === "win32") return t.skip("custom scanner fixture uses a shebang");
+  const fixture = createCloudflareDiffFixture(t);
+  const previousTupleEnv = process.env[EXACT_TUPLE_CONFIG_ENV];
+  process.env[EXACT_TUPLE_CONFIG_ENV] = "1";
+  t.after(() => {
+    if (previousTupleEnv === undefined) delete process.env[EXACT_TUPLE_CONFIG_ENV];
+    else process.env[EXACT_TUPLE_CONFIG_ENV] = previousTupleEnv;
+  });
+
+  const prompt =
+    JSON.stringify(
+      {
+        pullRequest: {
+          head: {
+            ref: "feat/bench-cloudflare-runtime",
+            sha: fixture.to,
+          },
+        },
+      },
+      null,
+      2,
+    ) + "\n";
+  const scratch = mkdtempSync(join(tmpdir(), "clawsweeper-prompt-oid-scratch-"));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+
+  for (const residualFinding of [false, true]) {
+    const callsFile = join(scratch, `calls-${residualFinding ? "fail" : "pass"}`);
+    useFakeScanner(
+      t,
+      `
+const headSha = ${JSON.stringify(fixture.to)};
+const residualFinding = ${JSON.stringify(residualFinding)};
+const primary = inputs.some(input => input.name === 'raw_diff' || input.name === '0');
+const promptInput = inputs.find(input => input.name === 'prompt');
+assert.ok(promptInput);
+fs.appendFileSync(${JSON.stringify(callsFile)}, primary ? 'primary\\n' : 'supplemental\\n');
+if (primary) {
+  assert.ok(promptInput.bytes.includes(Buffer.from(headSha)));
+} else {
+  assert.equal(promptInput.bytes.toString(), ${JSON.stringify(prompt.replaceAll(fixture.to, " ".repeat(40)))});
+}
+const emit = primary || residualFinding;
+const foundRaw = primary ? headSha : 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-ab';
+if (emit) console.log(JSON.stringify({
+  DetectorType: 100,
+  DetectorName: 'CloudflareApiToken',
+  DecoderName: primary ? 'HTML' : 'PLAIN',
+  SourceType: 15,
+  Verified: false,
+  Raw: foundRaw,
+  RawV2: '',
+  Redacted: '',
+  SecretParts: { key: foundRaw },
+  ExtraData: null,
+  StructuredData: null,
+  SourceMetadata: { Data: { Filesystem: { file: path.join(inputDir, promptInput.name), line: 5 } } },
+}));
+console.error(JSON.stringify({
+  level: 'info-0',
+  logger: 'trufflehog',
+  msg: 'finished scanning',
+  trufflehog_version: '${TRUFFLEHOG_VERSION}',
+  chunks: 1,
+  bytes: promptInput.bytes.length,
+  verified_secrets: 0,
+  unverified_secrets: emit ? 1 : 0,
+}));
+process.exit(emit ? 183 : 0);
+`,
+    );
+    const notices: string[] = [];
+    const mock = t.mock.method(console, "error", (value: unknown) => {
+      if (typeof value === "string") notices.push(value);
+    });
+    const runScan = () =>
+      scanAgentInput({
+        cwd: fixture.cwd,
+        prompt,
+        source: {
+          kind: "committed",
+          baseSha: fixture.from,
+          headSha: fixture.to,
+          gitMetadata: { oids: [fixture.to] },
+        },
+        timeoutMs: 30_000,
+      });
+    if (!residualFinding) {
+      assert.equal(runScan(), prompt);
+      assert.equal(notices.length, 1);
+      const parsed = JSON.parse(notices[0]!);
+      assert.equal(parsed.event, "agent_input_scan_classified");
+      assert.equal(parsed.classification, "git_object_id");
+      assert.equal(parsed.detector, "CloudflareApiToken");
+      assert.equal(parsed.source, "prompt");
+    } else {
+      assert.throws(
+        runScan,
+        (error: unknown) => error instanceof AgentInputScanError && error.reason === "findings",
+      );
+      assert.deepEqual(notices, []);
+    }
+    mock.mock.restore();
+    assert.equal(readFileSync(callsFile, "utf8"), "primary\nsupplemental\n");
+  }
+});
+
+test("real trufflehog admits proven prompt branch+SHA JSON after space-masked replay and refuses unapproved 40-hex or real tokens", (t) => {
+  const versionProbe = spawnSync("trufflehog", ["--version"], {
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  if (versionProbe.error || versionProbe.status !== 0) {
+    return t.skip("trufflehog binary is not available on PATH");
+  }
+  const detectedVersion = `${versionProbe.stdout ?? ""}\n${versionProbe.stderr ?? ""}`.match(
+    /trufflehog\s+(\d+\.\d+\.\d+)/i,
+  )?.[1];
+  const root = mkdtempSync(join(tmpdir(), "clawsweeper-real-trufflehog-prompt-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const runRealTruffleHog = (dir: string) => {
+    const result = spawnSync(
+      "trufflehog",
+      [
+        "filesystem",
+        dir,
+        "--results=verified,unknown,unverified",
+        "--fail",
+        "--fail-on-scan-errors",
+        "--no-update",
+        "--json",
+        "--no-color",
+        "--no-verification",
+      ],
+      { cwd: root, timeout: 30_000, maxBuffer: 1024 * 1024 },
+    );
+    assert.equal(result.error, undefined);
+    const stderrText =
+      detectedVersion && detectedVersion !== TRUFFLEHOG_VERSION
+        ? result.stderr
+            .toString("utf8")
+            .replaceAll(
+              `"trufflehog_version":"${detectedVersion}"`,
+              `"trufflehog_version":"${TRUFFLEHOG_VERSION}"`,
+            )
+        : result.stderr.toString("utf8");
+    return { status: result.status!, stdout: result.stdout, stderr: Buffer.from(stderrText) };
+  };
+
+  const headSha = "ef5bf1a26293523a7527bbf2a88d45b11f2da622";
+  const nonOidSha = "8f3c91a4d7e20b56c4a91f38e2d76b05a1c84e93";
+  const realShapedToken = "k8Qp3Zm9Xv2Ln7Rt4Wy6Bh1Df5Cj0Gs8Mv3Nt9Qa";
+
+  const makePromptJson = (sha: string, extra?: string) =>
+    JSON.stringify(
+      {
+        pullRequest: {
+          head: {
+            ref: "feat/bench-cloudflare-runtime",
+            sha,
+          },
+          ...(extra ? { note: extra } : {}),
+        },
+      },
+      null,
+      2,
+    ) + "\n";
+
+  const admittedDir = join(root, "admitted");
+  mkdirSync(admittedDir);
+  const admittedPromptPath = join(admittedDir, "prompt");
+  const admittedBytes = Buffer.from(makePromptJson(headSha));
+  writeFileSync(admittedPromptPath, admittedBytes);
+  const primaryAdmitted = runRealTruffleHog(admittedDir);
+  assert.equal(primaryAdmitted.status, 183, "real trufflehog must reproduce DetectorType 100");
+  const admittedInputs = new Map<string, StagedScanInput>([
+    [
+      admittedPromptPath,
+      { kind: "prompt", id: "prompt", bytes: admittedBytes, gitMetadata: { oids: [headSha] } },
+    ],
+  ]);
+  const admittedClassification = classifyReviewedFixtureScan(
+    primaryAdmitted.status,
+    primaryAdmitted.stdout,
+    primaryAdmitted.stderr,
+    admittedInputs,
+  );
+  assert.equal(admittedClassification.kind, "git_metadata_proof_required");
+  if (admittedClassification.kind === "git_metadata_proof_required") {
+    assert.equal(admittedClassification.notices[0]?.classification, "git_object_id");
+    assert.equal(admittedClassification.notices[0]?.detector, "CloudflareApiToken");
+    assert.equal(admittedClassification.notices[0]?.source, "prompt");
+    const maskedBytes = admittedClassification.proofInputs.get(admittedPromptPath);
+    assert.ok(maskedBytes);
+    const proofDir = join(root, "admitted-proof");
+    mkdirSync(proofDir);
+    const proofPromptPath = join(proofDir, "prompt");
+    writeFileSync(proofPromptPath, maskedBytes);
+    const supplementalAdmitted = runRealTruffleHog(proofDir);
+    assert.equal(supplementalAdmitted.status, 0);
+    assert.equal(supplementalAdmitted.stdout.length, 0);
+    const confirmation = classifyReviewedFixtureScan(
+      supplementalAdmitted.status,
+      supplementalAdmitted.stdout,
+      supplementalAdmitted.stderr,
+      new Map<string, StagedScanInput>([
+        [proofPromptPath, { kind: "additional", id: "prompt", bytes: maskedBytes }],
+      ]),
+    );
+    assert.equal(confirmation.kind, "classified");
+  }
+
+  for (const [label, dirName, candidate, oids] of [
+    ["non-OID 40-hex next to cloudflare branch ref", "non-oid", nonOidSha, [headSha]],
+    ["real-shaped token next to cloudflare branch ref", "real-token", realShapedToken, [headSha]],
+  ] as const) {
+    const caseDir = join(root, dirName);
+    mkdirSync(caseDir);
+    const casePromptPath = join(caseDir, "prompt");
+    const caseBytes = Buffer.from(makePromptJson(candidate));
+    writeFileSync(casePromptPath, caseBytes);
+    const scanResult = runRealTruffleHog(caseDir);
+    assert.equal(scanResult.status, 183, `${label}: real trufflehog must flag candidate`);
+    const result = classifyReviewedFixtureScan(
+      scanResult.status,
+      scanResult.stdout,
+      scanResult.stderr,
+      new Map<string, StagedScanInput>([
+        [
+          casePromptPath,
+          { kind: "prompt", id: "prompt", bytes: caseBytes, gitMetadata: { oids: [...oids] } },
+        ],
+      ]),
+    );
+    assert.equal(result.kind, "refused", label);
+  }
+
+  const mixedDir = join(root, "mixed");
+  mkdirSync(mixedDir);
+  const mixedPromptPath = join(mixedDir, "prompt");
+  const mixedBytes = Buffer.from(makePromptJson(headSha, `cloudflare token=${realShapedToken}`));
+  writeFileSync(mixedPromptPath, mixedBytes);
+  const mixedScan = runRealTruffleHog(mixedDir);
+  assert.equal(mixedScan.status, 183);
+  const mixedResult = classifyReviewedFixtureScan(
+    mixedScan.status,
+    mixedScan.stdout,
+    mixedScan.stderr,
+    new Map<string, StagedScanInput>([
+      [
+        mixedPromptPath,
+        { kind: "prompt", id: "prompt", bytes: mixedBytes, gitMetadata: { oids: [headSha] } },
+      ],
+    ]),
+  );
+  assert.equal(mixedResult.kind, "refused");
 });

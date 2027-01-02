@@ -37,6 +37,63 @@ export function resolveScannedGitBlob(
   return identity === id ? { file, bytes: entry.bytes } : undefined;
 }
 
+function isTokenByte(byte: number | undefined): boolean {
+  return (
+    byte !== undefined &&
+    ((byte >= 48 && byte <= 57) ||
+      (byte >= 65 && byte <= 90) ||
+      (byte >= 97 && byte <= 122) ||
+      byte === 95 ||
+      byte === 45)
+  );
+}
+
+/** Prove a complete Git object ID in prompt text matches host-rendered metadata only. */
+export function resolvePromptGitObjectMetadata(
+  prompt: StagedScanInput,
+  oid: string,
+  inputs: ReadonlyMap<string, StagedScanInput>,
+): number[] | undefined {
+  if (prompt.kind !== "prompt" || !prompt.bytes || !/^[0-9a-f]{40}$/.test(oid) || /^0+$/.test(oid))
+    return undefined;
+  const oids = prompt.gitMetadata?.oids;
+  const directCount = oids?.filter((entry) => entry === oid).length ?? 0;
+  if (!directCount) return undefined;
+  const historyCount =
+    prompt.gitMetadata?.historyOids?.filter((entry) => entry === oid).length ?? 0;
+  const expected = directCount + historyCount;
+  const literal = Buffer.from(oid);
+  for (const input of inputs.values()) {
+    if (!input.bytes) return undefined;
+    if (input !== prompt && input.bytes.includes(literal)) return undefined;
+  }
+  try {
+    new TextDecoder("utf-8", { fatal: true }).decode(prompt.bytes);
+  } catch {
+    return undefined;
+  }
+  const literalLines: number[] = [];
+  let line = 1;
+  let scanned = 0;
+  for (
+    let at = prompt.bytes.indexOf(literal);
+    at !== -1;
+    at = prompt.bytes.indexOf(literal, at + 1)
+  ) {
+    if (
+      isTokenByte(at > 0 ? prompt.bytes[at - 1] : undefined) ||
+      isTokenByte(prompt.bytes[at + literal.length])
+    )
+      return undefined;
+    for (; scanned < at; scanned++) {
+      if (prompt.bytes[scanned] === 10) line++;
+    }
+    literalLines.push(line);
+    if (literalLines.length > expected) return undefined;
+  }
+  return literalLines.length === expected ? literalLines : undefined;
+}
+
 /** Prove a complete Git object ID occurs only in host-generated diff metadata. */
 export function resolveGitObjectMetadata(
   patch: StagedScanInput,

@@ -414,6 +414,18 @@ ${additionalPrompt.trim()}
 ${runtimeHints.exactTuplePrompt.trim()}
 `
       : "";
+    if (gitMetadata && exactTuple) {
+      const exactTupleShas =
+        /Exact base SHA: ([0-9a-f]{40})\. Exact head SHA: ([0-9a-f]{40})\./.exec(
+          runtimeHints.exactTuplePrompt!.trim(),
+        );
+      if (exactTupleShas) {
+        const [, baseSha, headSha] = exactTupleShas;
+        const pull = asRecord(context.pullRequest);
+        if (baseSha && baseSha === asRecord(pull.base).sha) gitMetadata.oids.push(baseSha);
+        if (headSha && headSha === asRecord(pull.head).sha) gitMetadata.oids.push(headSha);
+      }
+    }
     const networkDescription =
       runtimeHints.networkCapability === "allowlisted-proxy"
         ? "Network egress uses a managed proxy limited to allowlisted GitHub, npm, Node, MDN, and OpenClaw documentation hosts; other hosts are blocked. A blocked request is not evidence about the PR."

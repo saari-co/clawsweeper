@@ -1,10 +1,14 @@
 import { sha256 } from "./content-hash.js";
 import { basename } from "node:path";
+import type { PromptGitMetadata } from "./clawsweeper-types.js";
 import { EXACT_TUPLE_CONFIG_ENV } from "./saari-exact-tuple.js";
 import { targetRepositoryProfileOverlayPath } from "./target-repository-config.js";
 import { TRUFFLEHOG_VERSION } from "./review-tool-bootstrap.js";
 import { resolvePatchWitnesses } from "./agent-input-scan-patch.js";
-import { resolveGitObjectMetadata } from "./agent-input-scan-git-metadata.js";
+import {
+  resolveGitObjectMetadata,
+  resolvePromptGitObjectMetadata,
+} from "./agent-input-scan-git-metadata.js";
 
 export function usesReviewedFixturePolicy(): boolean {
   return (
@@ -751,7 +755,8 @@ export interface ScanSourceReference {
 }
 
 export type ScanInputOrigin =
-  | { kind: "prompt" | "schema" | "additional" }
+  | { kind: "prompt"; gitMetadata?: PromptGitMetadata }
+  | { kind: "schema" | "additional" }
   | { kind: "raw_diff"; from: string; to: string }
   | { kind: "raw_diff_proof"; from: string; to: string }
   | {
@@ -1138,6 +1143,10 @@ function classifyReviewedFindings(
     string,
     NonNullable<ReturnType<typeof resolveGitObjectMetadata>>
   >();
+  const promptWitnesses = new Map<
+    string,
+    NonNullable<ReturnType<typeof resolvePromptGitObjectMetadata>>
+  >();
   const proofInputs = new Map<string, Buffer>();
   const classified = new Map<
     string,
@@ -1213,7 +1222,11 @@ function classifyReviewedFindings(
           exactCandidates.some((candidate) => candidate[6] === source),
         ) ||
         input.references.some(({ source }) => !fixture.sources.includes(source)));
-    if (staged?.kind === "patch" || staged?.kind === "raw_diff") {
+    if (
+      staged?.kind === "patch" ||
+      staged?.kind === "raw_diff" ||
+      (staged?.kind === "prompt" && (finding.DetectorType === 58 || finding.DetectorType === 100))
+    ) {
       if (typeof file !== "string" || scannerLine === null) return refuse("metadata_mismatch");
       if (finding.DetectorType === 58 || finding.DetectorType === 100) {
         const parts = object(finding.SecretParts);
@@ -1249,12 +1262,26 @@ function classifyReviewedFindings(
         )
           return refuse("metadata_mismatch");
         const witnessKey = `${file}:${rawDigest}`;
-        const witnesses =
-          objectWitnesses.get(witnessKey) ?? resolveGitObjectMetadata(staged, raw, inputs);
-        if (!witnesses) return refuse("material_not_reviewed");
-        objectWitnesses.set(witnessKey, witnesses);
+        let witnesses: Array<{ source: string; patchLine: number }> | undefined;
+        if (staged.kind === "prompt") {
+          const promptLines =
+            promptWitnesses.get(witnessKey) ?? resolvePromptGitObjectMetadata(staged, raw, inputs);
+          if (!promptLines) return refuse("material_not_reviewed");
+          promptWitnesses.set(witnessKey, promptLines);
+          witnesses = [
+            {
+              source: "prompt",
+              patchLine: promptLines.includes(scannerLine) ? scannerLine : promptLines[0]!,
+            },
+          ];
+        } else {
+          witnesses =
+            objectWitnesses.get(witnessKey) ?? resolveGitObjectMetadata(staged, raw, inputs);
+          if (!witnesses) return refuse("material_not_reviewed");
+          objectWitnesses.set(witnessKey, witnesses);
+        }
         // Only independently proven metadata fields change in this second input.
-        // The original complete patch remains part of the primary native scan.
+        // The original complete material remains part of the primary native scan.
         const proof = proofInputs.get(file) ?? Buffer.from(staged.bytes!);
         const literal = Buffer.from(raw);
         for (
@@ -1286,7 +1313,7 @@ function classifyReviewedFindings(
         }
         continue;
       }
-      if (staged.kind === "raw_diff") return refuse("material_not_reviewed");
+      if (staged.kind !== "patch") return refuse("material_not_reviewed");
       const exactSourceEscapedAttribution =
         finding.DecoderName === "ESCAPED_UNICODE" &&
         exactCandidates.some(
