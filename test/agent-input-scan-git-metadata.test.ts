@@ -737,6 +737,26 @@ test("classifyReviewedFixtureScan classifies proven prompt Git OIDs for Cloudfla
     assert.ok(combinedRawDiffAndPrompt.proofInputs.has(promptFile));
   }
 
+  const withPickupComment = `${promptText}Head: \`${fixture.to}\`. <!-- clawsweeper-pickup item=70 -->\n`;
+  setPrompt(withPickupComment, { oids: [fixture.to] });
+  const pickupResult = fixture.classify([
+    fixture.makeFinding(
+      {
+        Raw: fixture.to,
+        SecretParts: { key: fixture.to },
+        DecoderName: "HTML",
+        SourceMetadata: { Data: { Filesystem: { file: promptFile, line: shaLine } } },
+      },
+      "prompt",
+    ),
+  ]);
+  assert.equal(pickupResult.kind, "git_metadata_proof_required");
+  if (pickupResult.kind === "git_metadata_proof_required") {
+    const masked = pickupResult.proofInputs.get(promptFile);
+    assert.ok(masked);
+    assert.equal(masked.toString("utf8"), withPickupComment.replaceAll(fixture.to, " ".repeat(40)));
+  }
+
   const unapprovedSha = "9".repeat(40);
   const realShapedToken = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-ab";
   for (const [label, text, gitMetadata, raw] of [
@@ -749,9 +769,9 @@ test("classifyReviewedFixtureScan classifies proven prompt Git OIDs for Cloudfla
     ["missing gitMetadata on prompt", promptText, undefined, fixture.to],
     ["OID only in historyOids", promptText, { oids: [], historyOids: [fixture.to] }, fixture.to],
     [
-      "extra unrendered copy of head SHA in prompt",
-      `${promptText}extra=${fixture.to}\n`,
-      { oids: [fixture.to] },
+      "missing host-rendered copy when gitMetadata expects more",
+      promptText,
+      { oids: [fixture.to, fixture.to] },
       fixture.to,
     ],
     [

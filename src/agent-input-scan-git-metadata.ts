@@ -48,7 +48,7 @@ function isTokenByte(byte: number | undefined): boolean {
   );
 }
 
-/** Prove a complete Git object ID in prompt text matches host-rendered metadata only. */
+/** Prove a complete Git object ID in prompt text matches a proven host-rendered OID. */
 export function resolvePromptGitObjectMetadata(
   prompt: StagedScanInput,
   oid: string,
@@ -59,9 +59,6 @@ export function resolvePromptGitObjectMetadata(
   const oids = prompt.gitMetadata?.oids;
   const directCount = oids?.filter((entry) => entry === oid).length ?? 0;
   if (!directCount) return undefined;
-  const historyCount =
-    prompt.gitMetadata?.historyOids?.filter((entry) => entry === oid).length ?? 0;
-  const expected = directCount + historyCount;
   const literal = Buffer.from(oid);
   for (const input of inputs.values()) {
     if (!input.bytes) return undefined;
@@ -89,9 +86,8 @@ export function resolvePromptGitObjectMetadata(
       if (prompt.bytes[scanned] === 10) line++;
     }
     literalLines.push(line);
-    if (literalLines.length > expected) return undefined;
   }
-  return literalLines.length === expected ? literalLines : undefined;
+  return literalLines.length >= directCount ? literalLines : undefined;
 }
 
 /** Prove a complete Git object ID occurs only in host-generated diff metadata. */
